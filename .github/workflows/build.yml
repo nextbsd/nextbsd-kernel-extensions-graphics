@@ -14,6 +14,7 @@ on:
       - 'tools/check-kext-symbols.py'
       - 'tools/gen-bochs-personalities.sh'
       - 'tools/gen-vboxvideo-personalities.sh'
+      - 'tools/gen-vmwgfx-personalities.sh'
       - '.github/workflows/build.yml'
       - 'tools/ko2kext.sh'
       - 'tools/gen-i915-personalities.sh'
@@ -40,6 +41,7 @@ on:
       - 'tools/check-kext-symbols.py'
       - 'tools/gen-bochs-personalities.sh'
       - 'tools/gen-vboxvideo-personalities.sh'
+      - 'tools/gen-vmwgfx-personalities.sh'
       - '.github/workflows/build.yml'
       - 'tools/ko2kext.sh'
       - 'tools/gen-i915-personalities.sh'
@@ -959,8 +961,12 @@ jobs:
       # Placed LAST among the module builds on purpose. It adds headers under
       # /tmp/drm-kmod/include (asm/page.h and three linux/*_types-style
       # shims), and nothing compiles after it, so no existing module's include
-      # search can be affected. vmwgfx.ko is NOT copied to /tmp/ko-out: it is
-      # not packaged as a kext in this stage.
+      # search can be affected.
+      #
+      # When the module links AND its symbols resolve, it is copied to
+      # /tmp/ko-out and wrapped as VMwareGraphics.kext further down, so it can
+      # be carried to a VirtualBox guest and loaded. It is still not on
+      # REQUIRED_KOS: a build failure here drops the kext, not the job.
       - name: Build vmwgfx.ko (vendored Linux 6.12.85 vmwgfx/) (#842)
         if: always()
         continue-on-error: true
@@ -1010,6 +1016,14 @@ jobs:
               python3 "$GITHUB_WORKSPACE/nbkm-tools/tools/check-kext-symbols.py" \
                 "$KERNEL_SDK/kernel.symbols" "$SC" 2>&1
             } >> /tmp/vmwgfx-probe.log
+            # Package it only if it would load: a kext with a dangling symbol
+            # would fail the gating symbol check on the whole kext set.
+            if grep -qE '^  OK vmwgfx' /tmp/vmwgfx-probe.log; then
+              cp /tmp/drm-kmod/vmwgfx/vmwgfx.ko /tmp/ko-out/
+              echo "vmwgfx.ko resolves -- copied to ko-out for wrapping"
+            else
+              echo "vmwgfx.ko does not resolve -- NOT packaged"
+            fi
           fi
           exit 0
 
@@ -1158,6 +1172,17 @@ jobs:
             chmod +x "$T/gen-virtio-gpu-personalities.sh"
             "$T/gen-virtio-gpu-personalities.sh" nbkm-tools/graphics/include/linux/virtio_ids.h \
                 org.nextbsd.driver.VirtIOGraphics VirtIOGraphics > pers/VirtIOGraphics.iokitpersonalities
+          fi
+          # vmwgfx (nextbsd/nextbsd#842): both arches too. 15ad:0405 is what
+          # VirtualBox's VMSVGA and VMware on x86 show, 15ad:0406 what an
+          # arm64 guest shows; the ids come from the driver's own table.
+          if [ -f /tmp/ko-out/vmwgfx.ko ]; then
+            chmod +x "$T/gen-vmwgfx-personalities.sh"
+            "$T/gen-vmwgfx-personalities.sh" \
+                /tmp/drm-kmod/drivers/gpu/drm/vmwgfx/vmwgfx_drv.c \
+                /tmp/drm-kmod/drivers/gpu/drm/vmwgfx/vmwgfx_drv.h \
+                nbkm-tools/graphics/vmwgfx/vmwgfx_freebsd.h \
+                org.nextbsd.driver.VMwareGraphics VMwareGraphics > pers/VMwareGraphics.iokitpersonalities
           fi
           # vc4 / BCM2712 (#65). These two are checked into the repo instead of
           # being generated, which is the opposite of every generator above, and
@@ -1435,6 +1460,15 @@ jobs:
                  -p pers/VirtIOGraphics.iokitpersonalities \
                  "$KO/virtio_gpu_drm.ko" VirtIOGraphics org.nextbsd.driver.VirtIOGraphics
           fi
+          # vmwgfx (nextbsd/nextbsd#842), both arches. Its dependency shape is
+          # its own: drm core, TTM and dmabuf directly, and NONE of the helper
+          # kexts -- it brings its own TTM managers and planes.
+          if [ -f "$KO/vmwgfx.ko" ] && [ -f pers/VMwareGraphics.iokitpersonalities ]; then
+            "$K" -o "$O" -l org.nextbsd.kpi.IOGraphics -l org.nextbsd.kpi.TTM \
+                 -l org.nextbsd.kpi.DMABuf \
+                 -p pers/VMwareGraphics.iokitpersonalities \
+                 "$KO/vmwgfx.ko" VMwareGraphics org.nextbsd.driver.VMwareGraphics
+          fi
           echo "=== built kexts ==="
           for d in "$O"/*.kext; do echo "  $(basename "$d") ($(du -sh "$d" | cut -f1))"; done
 
@@ -1515,6 +1549,11 @@ jobs:
                                            'org.nextbsd.kpi.IOGraphicsExtras',
                                            'org.nextbsd.kpi.IOGraphicsShmem',
                                            'org.nextbsd.kpi.LinuxVirtIO'])
+          # vmwgfx: one vendor (15ad), two ids, no helper kexts.
+          if os.path.exists('kexts/VMwareGraphics.kext'):
+              checks['VMwareGraphics'] = ('org.nextbsd.driver.VMwareGraphics', '15ad',
+                                          ['org.nextbsd.kpi.IOGraphics','org.nextbsd.kpi.TTM',
+                                           'org.nextbsd.kpi.DMABuf'])
           def load(n):
               return plistlib.load(open(f'kexts/{n}.kext/Contents/Info.plist','rb'))
           for name,(bid,vendor,deps) in checks.items():
@@ -1557,7 +1596,8 @@ jobs:
           # Build the list from what actually shipped: IntelGraphics is absent on
           # arm64, and the virtual-GPU kexts are amd64-only too.
           allmatched=[n for n in ('AMDGraphics','RadeonGraphics','IntelGraphics',
-                                  'BochsGraphics','VBoxGraphics','VirtIOGraphics') if n in checks]
+                                  'BochsGraphics','VBoxGraphics','VirtIOGraphics',
+                                  'VMwareGraphics') if n in checks]
           pairs=[(a,b) for i,a in enumerate(allmatched) for b in allmatched[i+1:]]
           for a,b in pairs:
               o=ids(a)&ids(b)

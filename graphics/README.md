@@ -39,7 +39,7 @@ driver is the helper layer, not the driver*.
     bochs/             \
     vboxvideo/          > driver modules: Makefile + kld glue
     virtio_gpu_drm/    /
-    vmwgfx/            probe build only -- see "vmwgfx" below
+    vmwgfx/            non-gating build, wrapped as VMwareGraphics.kext -- see "vmwgfx" below
 
 Each helper `.ko` compiles its helpers **once** and exports them. Bundling them
 per-driver would make two drivers collide on `EXPORT_SYMS`, which is why the
@@ -105,7 +105,7 @@ From the CI build log, not estimated:
 | `drm_shmem_helpers` | compile-only, non-gating, both arches |
 | `linuxkpi_virtio` | compile-only, non-gating, both arches |
 | `virtio_gpu_drm` | compile-only, non-gating, both arches |
-| `vmwgfx` | probe build, non-gating, both arches — compiles, links and resolves; never loaded (see "vmwgfx" below) |
+| `vmwgfx` | non-gating, both arches — compiles, links and resolves; wrapped as `VMwareGraphics.kext` (`15ad:0405`, `15ad:0406`) when it does; never loaded (see "vmwgfx" below) |
 
 The three new steps exist to *measure*, in the same shape the bochs and
 vboxvideo steps started in: they print missing headers, undeclared identifiers,

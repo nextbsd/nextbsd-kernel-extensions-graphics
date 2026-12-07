@@ -15,7 +15,8 @@
 # The uapi header <drm/vmwgfx_drm.h> is NOT vendored: drm-kmod already ships
 # it and it is byte-identical to v6.12.85's.
 #
-# STATUS: probe build. Not on REQUIRED_KOS, not wrapped as a kext. The CI step
+# STATUS: non-gating build. Not on REQUIRED_KOS; wrapped as VMwareGraphics.kext
+# when it links and its symbols resolve. The CI step
 # runs `make -k` and prints what is still missing.
 .include "../kconfig.mk"
 

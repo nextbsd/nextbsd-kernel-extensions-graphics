@@ -105,6 +105,7 @@ From the CI build log, not estimated:
 | `drm_shmem_helpers` | compile-only, non-gating, both arches |
 | `linuxkpi_virtio` | compile-only, non-gating, both arches |
 | `virtio_gpu_drm` | compile-only, non-gating, both arches |
+| `vmwgfx` | probe build, non-gating, both arches — compiles, links and resolves; never loaded (see "vmwgfx" below) |
 
 The three new steps exist to *measure*, in the same shape the bochs and
 vboxvideo steps started in: they print missing headers, undeclared identifiers,
@@ -133,3 +134,86 @@ What is **not** proven yet, in dependency order:
 Userspace needs no work for any of it: Mesa already builds the virgl Gallium
 driver unconditionally on both architectures, and `libdrm` installs
 `virtgpu_drm.h` on both.
+
+## vmwgfx (nextbsd/nextbsd#842)
+
+The VMware SVGA driver, for VirtualBox's default display adapter (VMSVGA, PCI
+`15ad:0405`) and for VMware guests (`15ad:0405` on x86, SVGA3 `15ad:0406` on
+arm64). Vendored from Linux v6.12.85 to match drm-kmod `drm_v6.12.85_3`. The
+uapi header `drm/vmwgfx_drm.h` is not vendored: drm-kmod ships it,
+byte-identical.
+
+Unlike bochs, vboxvideo and virtio-gpu it needs none of the helper modules. It
+brings its own TTM managers and planes and sits on `drm.ko`, `ttm.ko` and
+`dmabuf.ko` directly.
+
+### Measured (CI probe, clang 19, `-Werror`)
+
+| | amd64 | arm64 |
+|---|---|---|
+| sources compiled | 38 of 38 | 38 of 38 |
+| compiler errors | 0 | 0 |
+| `vmwgfx.ko` links | yes | yes |
+| undefined symbols resolvable by kernel + drm + ttm + dmabuf | all 345 | all 344 |
+
+That is a build result and nothing more. **The module has never been loaded.**
+
+### Not compiled
+
+`vmwgfx_msg.c` — the VMware backdoor RPC channel (host log, guestinfo, the MSG
+ioctl) and mksGuestStats. It needs `<asm/vmware.h>`'s `vmware_hypercall1..7`
+and the high-bandwidth variants, `<linux/objtool.h>`, `strncpy_from_user()` and
+`task_pgrp_vnr()`, none of which LinuxKPI has. `vmwgfx_freebsd.c` supplies its
+eight entry points as "no backdoor" stubs. The driver disables the backdoor by
+itself on a hypervisor that is not VMware, so on VirtualBox nothing is lost; on
+VMware the host log line, the simulated-vblank guestinfo query and the
+MSG/MKSSTAT ioctls are.
+
+### Gaps closed here
+
+| gap | needed by | how |
+|---|---|---|
+| `linux/rbtree_types.h`, `linux/hrtimer_types.h`, `linux/fsnotify.h`, `asm/page.h` absent | `vmwgfx_bo.h`, `vmwgfx_vkms.h`, `vmwgfx_stdu.c`, `vm_basic_types.h`, `vmwgfx_mksstat.h` | headers under `include/` |
+| `atomic64_t` not visible through `linux/types.h` | `vm_basic_types.h` | guarded `#include <linux/atomic.h>` |
+| `PCI_VENDOR_ID_VMWARE`, `LIST_HEAD_INIT`, `VM_RAND_READ`, `LINUX_VERSION_MAJOR/PATCHLEVEL/SUBLEVEL`, `idr_init_base()`, `dma_get_max_seg_size()` | `vmwgfx_drv.c`, `vmwgfx_validation.h`, `vmwgfx_page_dirty.c`, `ttm_object.c`, `vmwgfx_ttm_buffer.c` | `vmwgfx/vmwgfx_freebsd.h` |
+| `devm_memremap()` (SVGA II FIFO BAR) | `vmwgfx_drv.c` | `memremap()` + `lkpi_devm_add_action()` |
+| `dma_buf_mmap()` | `vmwgfx_gem.c` | returns `-ENODEV`: mmap of an *imported* dma-buf is unsupported |
+| `inl()`/`outl()` on arm64 | `vmwgfx_drv.h` (`vmw_read`/`vmw_write`, IRQ status) | compile-only stubs; arm64 is SVGA3, MMIO only |
+| `hypervisor_is_type(X86_HYPER_VMWARE)` | `vmwgfx_drv.c` | `vm_guest == VM_GUEST_VMWARE` |
+| `drm_device::anon_inode` | `vmwgfx_drv.c` | `NULL`, as radeon and the VRAM helper pass |
+| `drm_module_pci_driver()`, one-argument `MODULE_VERSION`, driver name | `vmwgfx_drv.c` | `LKPI_DRIVER_MODULE`, `.name = "drmn"`, as bochs and vboxvideo |
+| `wp_shared_mapping_range()`, `clean_record_shared_mapping_range()`, `unmap_shared_mapping_range()`, `page_mkwrite`/`pfn_mkwrite` vm_ops | `vmwgfx_page_dirty.c`, `vmwgfx_gem.c` | every page of a tracked buffer is reported dirty on each scan; MKWRITE mode is never selected; unmap goes through `drm_vma_node_unmap()` |
+| `struct page::lru` | `vmwgfx_validation.c` | a list node per page |
+| `dma_buf->file->f_count` is a native `refcount(9)` count | `ttm_object.c` | `refcount_acquire_if_not_zero()` |
+| `drm_file::pid` is a `pid_t`; no `PIDTYPE_TGID` | `vmwgfx_gem.c` (debugfs) | prints the pid only |
+| `hrtimer_forward_now()` returns nothing; `struct hrtimer` has no `node.expires` | `vmwgfx_vkms.c` | overrun count fixed at 1; expiry approximated as now + one period |
+| VRAM BAR pfns have no `vm_page` | `vmwgfx_drv.c` | `vm_phys_fictitious_reg_range()`, the same fix as the VRAM GEM helper |
+
+### Gaps still open
+
+| gap | size | plan |
+|---|---|---|
+| Never loaded: attach, IRQ, FIFO, modeset and the fault path are untested | — | package as a kext, add `15ad:0405`/`0406` personalities, boot it on VirtualBox |
+| Real dirty tracking | large | walk the pmap of the object's mappings (`pmap_is_modified()` / `pmap_remove_write()`), or a FreeBSD write-notify hook; until then tracked buffers are uploaded whole |
+| Backdoor on VMware hosts | small on x86, medium on arm64 | x86: FreeBSD's own `vmware_hvcall()` (`x86/include/vmware.h`) covers the low-bandwidth calls; the `rep ins/outs` high-bandwidth path and the arm64 `mrs`-trap calls in `vmwgfx_msg_arm64.h` need writing or porting |
+| `dma_buf_mmap()` | small | add to drm-kmod's dma-buf |
+| vkms vblank timestamps | small | an absolute expiry in LinuxKPI's `struct hrtimer`; only reachable with the backdoor |
+
+### Cursor
+
+All three paths are compiled; none is dropped.
+
+| path | used when | needs |
+|---|---|---|
+| image: cursor MOB | `SVGA_CAP2_CURSOR_MOB` and MOBs (guest-backed objects) | a TTM buffer + kernel map |
+| image: `SVGA_CMD_DEFINE_ALPHA_CURSOR` | otherwise | a FIFO or command-buffer reservation |
+| position: `SVGA_REG_CURSOR4_*` | `SVGA_CAP2_EXTRA_REGS` | register writes |
+| position: FIFO cursor bypass 3 | `SVGA_FIFO_CAP_CURSOR_BYPASS_3` | writes into the mapped FIFO |
+| position: `SVGA_REG_CURSOR_X/Y/ON` | otherwise | register writes |
+| cursor-bypass ioctl, legacy hotspot | userspace asks | nothing platform-specific |
+
+One thing a compositor must know: the driver sets `DRIVER_CURSOR_HOTSPOT`, and
+drm-kmod's `drm_plane.c` then hides the cursor plane from an **atomic** client
+that has not set `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT`. A client that sees no
+cursor plane on this device has to set that cap (or use the legacy cursor
+ioctl).

@@ -947,9 +947,11 @@ jobs:
       # PROBE (nextbsd/nextbsd#842, epic #841): vmwgfx, the VMware SVGA driver.
       # VMSVGA (15ad:0405) is VirtualBox's default display adapter and nothing
       # here binds it. This step only MEASURES: the driver is vendored from
-      # Linux v6.12.85 and is not expected to link yet. `make -k` so every
+      # Linux v6.12.85 and nothing has loaded it yet. `make -k` so every
       # source file is attempted, error limit lifted so a file reports all of
       # its gaps rather than the first 20, and the step can not fail the job.
+      # (The step name keeps "(#842)" glued to the parenthesis: " #" starts a
+      # YAML comment, which silently truncated the name on the first run.)
       #
       # Both arches: amd64 is the VirtualBox/VMware case (SVGA II, port I/O),
       # arm64 is SVGA3 (15ad:0406, MMIO registers) on VMware Fusion.
@@ -959,7 +961,7 @@ jobs:
       # shims), and nothing compiles after it, so no existing module's include
       # search can be affected. vmwgfx.ko is NOT copied to /tmp/ko-out: it is
       # not packaged as a kext in this stage.
-      - name: Build vmwgfx.ko (vendored Linux 6.12.85 vmwgfx/, #842)
+      - name: Build vmwgfx.ko (vendored Linux 6.12.85 vmwgfx/) (#842)
         if: always()
         continue-on-error: true
         run: |

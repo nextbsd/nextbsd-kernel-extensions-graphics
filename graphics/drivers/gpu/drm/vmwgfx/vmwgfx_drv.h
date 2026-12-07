@@ -489,6 +489,10 @@ struct vmw_private {
 	resource_size_t io_start;
 	resource_size_t vram_start;
 	resource_size_t vram_size;
+#ifdef __FreeBSD__
+	/* Bytes of VRAM registered as a fictitious page range; 0 = none. */
+	resource_size_t fbsd_vram_fict_size;
+#endif
 	resource_size_t max_primary_mem;
 	u32 __iomem *rmmio;
 	u32 *fifo_mem;

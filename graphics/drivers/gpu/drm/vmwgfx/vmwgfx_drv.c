@@ -60,6 +60,12 @@
 #include <sys/param.h>
 #include <sys/sysctl.h>
 
+/* For vm_phys_fictitious_reg_range(); see vmw_fbsd_vram_register(). */
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/vm_page.h>
+#include <vm/vm_phys.h>
+
 /*
  * The Makefile passes -DDRM_SYSCTL_PARAM_PREFIX=_vmwgfx, so linuxkpi's
  * moduleparam.h hangs this driver's tunables off hw.vmwgfx; that parent node
@@ -719,9 +725,70 @@ static int vmw_dma_masks(struct vmw_private *dev_priv)
 	return ret;
 }
 
+#ifdef __FreeBSD__
+/*
+ * Register the part of the VRAM BAR that TTM_PL_VRAM hands out as a
+ * fictitious page range.
+ *
+ * vmw_ttm_io_mem_reserve() marks a VRAM-resident buffer is_iomem, and for
+ * those drm-kmod's ttm_bo_vm_fault_reserved() feeds the raw BAR pfn to
+ * lkpi_vmf_insert_pfn_prot_locked(), which resolves it with PHYS_TO_VM_PAGE()
+ * and needs a managed, unbusied vm_page behind it. Device memory has one only
+ * if the range was registered; without it the first userspace touch of such a
+ * buffer blocks forever in vm_page_busy_acquire() (nextbsd-kernel#71). The
+ * legacy display unit pins its scanout buffer at the start of VRAM, so this
+ * is the path a mmap of the visible framebuffer takes. Same fix, for the same
+ * reason, as drm_vram_mm_init() in ../drm_gem_vram_helper.c; amdgpu, radeon
+ * and i915 do it through drm-kmod's register_fictitious_range().
+ *
+ * VM_MEMATTR_DEFAULT because vmw_ttm_io_mem_reserve() declares the range
+ * ttm_cached -- it is guest RAM behind a virtual BAR, not a write-combined
+ * device aperture.
+ *
+ * Must be undone exactly once: a second registration of an overlapping span
+ * fails with EINVAL, so a leaked range would break the next kldload.
+ */
+static int vmw_fbsd_vram_register(struct vmw_private *dev_priv)
+{
+	vm_paddr_t start = dev_priv->vram_start;
+	vm_paddr_t size =
+	    (vm_paddr_t)(dev_priv->vram_size >> PAGE_SHIFT) << PAGE_SHIFT;
+	int error;
+
+	if (size == 0 || dev_priv->fbsd_vram_fict_size != 0)
+		return 0;
+
+	error = vm_phys_fictitious_reg_range(start, start + size,
+	    VM_MEMATTR_DEFAULT);
+	if (error != 0) {
+		drm_err(&dev_priv->drm,
+			"Failed registering VRAM fictitious range: %d\n", error);
+		return -error;
+	}
+	dev_priv->fbsd_vram_fict_size = size;
+	return 0;
+}
+
+static void vmw_fbsd_vram_unregister(struct vmw_private *dev_priv)
+{
+	vm_paddr_t start = dev_priv->vram_start;
+
+	if (dev_priv->fbsd_vram_fict_size == 0)
+		return;
+	vm_phys_fictitious_unreg_range(start,
+	    start + dev_priv->fbsd_vram_fict_size);
+	dev_priv->fbsd_vram_fict_size = 0;
+}
+#endif /* __FreeBSD__ */
+
 static int vmw_vram_manager_init(struct vmw_private *dev_priv)
 {
 	int ret;
+#ifdef __FreeBSD__
+	ret = vmw_fbsd_vram_register(dev_priv);
+	if (ret)
+		return ret;
+#endif
 	ret = ttm_range_man_init(&dev_priv->bdev, TTM_PL_VRAM, false,
 				 dev_priv->vram_size >> PAGE_SHIFT);
 	ttm_resource_manager_set_used(ttm_manager_type(&dev_priv->bdev, TTM_PL_VRAM), false);
@@ -731,6 +798,9 @@ static int vmw_vram_manager_init(struct vmw_private *dev_priv)
 static void vmw_vram_manager_fini(struct vmw_private *dev_priv)
 {
 	ttm_range_man_fini(&dev_priv->bdev, TTM_PL_VRAM);
+#ifdef __FreeBSD__
+	vmw_fbsd_vram_unregister(dev_priv);
+#endif
 }
 
 static int vmw_setup_pci_resources(struct vmw_private *dev,
@@ -1181,6 +1251,14 @@ out_no_kms:
 	vmw_devcaps_destroy(dev_priv);
 	vmw_vram_manager_fini(dev_priv);
 out_no_vram:
+#ifdef __FreeBSD__
+	/*
+	 * Upstream jumps here without vmw_vram_manager_fini() both when the
+	 * manager failed to initialise and when vmw_devcaps_create() failed
+	 * after it succeeded. Idempotent, so the fall-through case is fine.
+	 */
+	vmw_fbsd_vram_unregister(dev_priv);
+#endif
 	ttm_device_fini(&dev_priv->bdev);
 out_no_bdev:
 	vmw_fence_manager_takedown(dev_priv->fman);

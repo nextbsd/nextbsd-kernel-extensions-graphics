@@ -154,7 +154,7 @@ brings its own TTM managers and planes and sits on `drm.ko`, `ttm.ko` and
 | sources compiled | 38 of 38 | 38 of 38 |
 | compiler errors | 0 | 0 |
 | `vmwgfx.ko` links | yes | yes |
-| undefined symbols resolvable by kernel + drm + ttm + dmabuf | all 345 | all 344 |
+| undefined symbols resolvable by kernel + drm + ttm + dmabuf | all 347 | all 346 |
 
 That is a build result and nothing more. **The module has never been loaded.**
 

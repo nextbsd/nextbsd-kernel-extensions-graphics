@@ -984,6 +984,17 @@ static int vmw_driver_load(struct vmw_private *dev_priv, u32 pci_id)
 				 cap2_names, ARRAY_SIZE(cap2_names));
 	}
 
+#ifdef __FreeBSD__
+	/*
+	 * VirtualBox's VMSVGA is a device this port is tested on, so it does
+	 * not get upstream's three error lines; any other hypervisor still
+	 * does.
+	 */
+	if (!vmwgfx_supported(dev_priv) && vm_guest == VM_GUEST_VBOX) {
+		vmw_disable_backdoor();
+		drm_info(&dev_priv->drm, "Running on VirtualBox (VMSVGA).\n");
+	} else
+#endif
 	if (!vmwgfx_supported(dev_priv)) {
 		vmw_disable_backdoor();
 		drm_err_once(&dev_priv->drm,

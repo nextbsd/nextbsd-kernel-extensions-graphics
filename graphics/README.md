@@ -105,7 +105,7 @@ From the CI build log, not estimated:
 | `drm_shmem_helpers` | compile-only, non-gating, both arches |
 | `linuxkpi_virtio` | compile-only, non-gating, both arches |
 | `virtio_gpu_drm` | compile-only, non-gating, both arches |
-| `vmwgfx` | non-gating, both arches — compiles, links and resolves; wrapped as `VMwareGraphics.kext` (`15ad:0405`, `15ad:0406`) when it does; never loaded (see "vmwgfx" below) |
+| `vmwgfx` | non-gating build, both arches, wrapped as `VMwareGraphics.kext` (`15ad:0405`, `15ad:0406`) — attaches and runs the Desktop on VirtualBox amd64 (BIOS and UEFI) and arm64; not tried on VMware (see "vmwgfx" below) |
 
 The three new steps exist to *measure*, in the same shape the bochs and
 vboxvideo steps started in: they print missing headers, undeclared identifiers,
@@ -156,7 +156,28 @@ brings its own TTM managers and planes and sits on `drm.ko`, `ttm.ko` and
 | `vmwgfx.ko` links | yes | yes |
 | undefined symbols resolvable by kernel + drm + ttm + dmabuf | all 347 | all 346 |
 
-That is a build result and nothing more. **The module has never been loaded.**
+### Tested (2026-12-06, live Desktop image 27.0.0-225, kext copied in)
+
+| | VirtualBox 7.2.6, amd64 guest | VirtualBox 7.2.22, arm64 guest |
+|---|---|---|
+| device | `15ad:0405` SVGA II, I/O ports + FIFO | `15ad:0406` SVGA3, MMIO, no FIFO |
+| attach | yes, legacy BIOS and UEFI | yes (UEFI) |
+| console hand-over | `vga` -> `drmfb` (BIOS), `efifb` -> `drmfb` (UEFI) | `efifb` -> `drmfb` |
+| interrupt | INTx | INTx |
+| WindowServer | starts, 1280x800, Desktop comes up | same |
+| mode change from the guest | 1600x900 | 1920x1080 |
+| loaded by kextd on the PCI match | yes | not tried |
+| cursor image path | `SVGA_CMD_DEFINE_ALPHA_CURSOR` | cursor MOB |
+| cursor position path | FIFO cursor bypass 3 | `SVGA_REG_CURSOR_X/Y/ON` |
+| pointer: shape changes reach the host (arrow, I-beam), hot spot, absolute and relative motion, after a mode change | yes | yes (absolute only: the guest has a USB tablet) |
+
+The pointer was checked through VirtualBox's own state (`debugvm info
+vmsvga`, and the pointer shape its API hands a frontend) on headless VMs, not
+by eye in a VM window. A hardware cursor is not part of a headless
+screenshot.
+
+Not tested: VMware (Workstation, Fusion, ESXi); a boot from an image that
+already contains the kext; an installed system; 3D.
 
 ### Not compiled
 
@@ -189,11 +210,23 @@ MSG/MKSSTAT ioctls are.
 | `hrtimer_forward_now()` returns nothing; `struct hrtimer` has no `node.expires` | `vmwgfx_vkms.c` | overrun count fixed at 1; expiry approximated as now + one period |
 | VRAM BAR pfns have no `vm_page` | `vmwgfx_drv.c` | `vm_phys_fictitious_reg_range()`, the same fix as the VRAM GEM helper |
 
+Found by loading it, each one a failed attach or a panic until fixed:
+
+| gap | symptom | how |
+|---|---|---|
+| `devm_ioremap()` is a LinuxKPI inline returning NULL | arm64: "Failed mapping registers mmio memory" | `ioremap()` + a devres action, in `vmwgfx_freebsd.h` |
+| `pci_alloc_irq_vectors(PCI_IRQ_ALL_TYPES)` returns `-ENOSPC` for a device with no MSI capability, without trying INTx | "IRQ's are unavailable, nvec: -28" | ask again for `PCI_IRQ_INTX` alone |
+| `dma_pool_zalloc()` passes `M_ZERO` to UMA, which zeroes the pool's bookkeeping object, not the buffer | NULL from the first call, then `panic: pctrie_insert_lookup_strict: key 0 is already present` | allocate without the flag, `memset()` the buffer |
+| `dma_get_max_seg_size()` stand-in answered `UINT_MAX`; `__sg_alloc_table_from_pages()` wants a page-aligned `max_segment` | "Unable to initialize guest Memory OBjects" (`-EINVAL`) | round down to a page |
+| upstream logs three "unsupported hypervisor" errors on anything that is not VMware | console noise on VirtualBox | one info line when `vm_guest == VM_GUEST_VBOX` |
+
 ### Gaps still open
 
 | gap | size | plan |
 |---|---|---|
-| Never loaded: attach, IRQ, FIFO, modeset and the fault path are untested | — | package as a kext, add `15ad:0405`/`0406` personalities, boot it on VirtualBox |
+| VMware hosts | — | untested; nothing here is VirtualBox-specific, but nothing has run there |
+| A failed attach on VirtualBox arm64 took the VM down | — | seen twice while the gaps above were open: the driver's error unwind after a failed `vmw_request_device_late()` made VirtualBox 7.2.22 itself crash (NULL dereference in its device code on a register write). Not seen once attach succeeds. Unload has not been tried |
+| Resize when the VM window is resized | medium | the device only suggests a size; Linux guests act on it through a user-space helper that calls the driver's update-layout ioctl. Until something does that here, the mode is changed from the guest (Displays, `wsctl displays`) |
 | Real dirty tracking | large | walk the pmap of the object's mappings (`pmap_is_modified()` / `pmap_remove_write()`), or a FreeBSD write-notify hook; until then tracked buffers are uploaded whole |
 | Backdoor on VMware hosts | small on x86, medium on arm64 | x86: FreeBSD's own `vmware_hvcall()` (`x86/include/vmware.h`) covers the low-bandwidth calls; the `rep ins/outs` high-bandwidth path and the arm64 `mrs`-trap calls in `vmwgfx_msg_arm64.h` need writing or porting |
 | `dma_buf_mmap()` | small | add to drm-kmod's dma-buf |

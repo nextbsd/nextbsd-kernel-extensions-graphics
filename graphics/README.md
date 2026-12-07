@@ -31,6 +31,7 @@ driver is the helper layer, not the driver*.
                        Linux sources
     include/drm/       their headers, verbatim
     include/linux/     LinuxKPI additions (virtio*.h) -- ours, not vendored
+    include/asm/       likewise (asm/page.h, for vmwgfx)
     include/uapi/      Linux uapi headers, verbatim
     drm_extra_helpers/ FreeBSD module: simple-KMS, VRAM GEM, shadow planes
     drm_shmem_helpers/ FreeBSD module: shmem GEM + fbdev-over-shmem
@@ -38,6 +39,7 @@ driver is the helper layer, not the driver*.
     bochs/             \
     vboxvideo/          > driver modules: Makefile + kld glue
     virtio_gpu_drm/    /
+    vmwgfx/            probe build only -- see "vmwgfx" below
 
 Each helper `.ko` compiles its helpers **once** and exports them. Bundling them
 per-driver would make two drivers collide on `EXPORT_SYMS`, which is why the
@@ -59,6 +61,7 @@ Vendored files keep their upstream SPDX line; there is no single licence across
 | DRM helpers (`drm_simple_kms_helper.c`, `drm_gem_vram_helper.c`, `drm_gem_atomic_helper.c`, `drm_gem_framebuffer_helper.c`), `tiny/bochs.c` | GPL-2.0-or-later |
 | `vboxvideo/` | MIT |
 | `drivers/gpu/drm/virtio/` | MIT (the X11-style Red Hat header), except `virtgpu_submit.c` which is SPDX MIT |
+| `drivers/gpu/drm/vmwgfx/` (65 files, Linux v6.12.85) | SPDX `GPL-2.0 OR MIT` on 63 files; `vmwgfx_msg_x86.h` is SPDX `GPL-2.0+ OR MIT`; `ttm_object.h` has no SPDX line and carries only the VMware permission-notice header (MIT wording) |
 | `lib/genalloc.c`, `drm_gem_shmem_helper.c` | **GPL-2.0-only** |
 | our own code — the virtio shim, every `*_freebsd.c` glue file, `virtgpu_trace.h` | BSD-2-Clause, as is the repo |
 

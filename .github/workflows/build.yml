@@ -944,6 +944,147 @@ jobs:
               exit 1 ;;
           esac
 
+      # PROBE (nextbsd/nextbsd#842, epic #841): vmwgfx, the VMware SVGA driver.
+      # VMSVGA (15ad:0405) is VirtualBox's default display adapter and nothing
+      # here binds it. This step only MEASURES: the driver is vendored from
+      # Linux v6.12.85 and is not expected to link yet. `make -k` so every
+      # source file is attempted, error limit lifted so a file reports all of
+      # its gaps rather than the first 20, and the step can not fail the job.
+      #
+      # Both arches: amd64 is the VirtualBox/VMware case (SVGA II, port I/O),
+      # arm64 is SVGA3 (15ad:0406, MMIO registers) on VMware Fusion.
+      #
+      # Placed LAST among the module builds on purpose. It adds headers under
+      # /tmp/drm-kmod/include (asm/page.h and three linux/*_types-style
+      # shims), and nothing compiles after it, so no existing module's include
+      # search can be affected. vmwgfx.ko is NOT copied to /tmp/ko-out: it is
+      # not packaged as a kext in this stage.
+      - name: Build vmwgfx.ko (vendored Linux 6.12.85 vmwgfx/, #842)
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p /tmp/drm-kmod/drivers/gpu/drm/vmwgfx \
+                   /tmp/drm-kmod/include/linux /tmp/drm-kmod/include/asm
+          cp -R nbkm-tools/graphics/drivers/gpu/drm/vmwgfx/* /tmp/drm-kmod/drivers/gpu/drm/vmwgfx/
+          cp nbkm-tools/graphics/include/linux/*.h /tmp/drm-kmod/include/linux/
+          cp nbkm-tools/graphics/include/asm/*.h   /tmp/drm-kmod/include/asm/
+          cp -R nbkm-tools/graphics/vmwgfx /tmp/drm-kmod/
+          NPROC=$(nproc)
+          cd /usr/src
+          ./tools/build/make.py \
+            --cross-bindir="${CROSS_BINDIR}" \
+            TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
+            buildenv BUILDENV_SHELL="make -k -C /tmp/drm-kmod/vmwgfx -j${NPROC} SYSDIR=${KERNEL_SDK}/sys VMWGFX_PROBE=1" \
+            > /tmp/vmwgfx-probe.log 2>&1
+          echo "build exit: $?"
+          # Which objects exist is the per-file truth; record it in the log so
+          # the uploaded artifact is self-contained.
+          {
+            echo "=== vmwgfx objects built (${{ matrix.target }}) ==="
+            ls /tmp/drm-kmod/vmwgfx/ 2>/dev/null | grep '\.o$'
+            echo "=== vmwgfx.ko ==="
+            ls -l /tmp/drm-kmod/vmwgfx/vmwgfx.ko 2>&1
+          } >> /tmp/vmwgfx-probe.log
+          # Would it kldload? A .ko links with its undefined symbols left
+          # dangling, so "it built" says nothing about symbols that exist in a
+          # header and in no module. Run the kext symbol gate against a
+          # throwaway bundle set holding ONLY what vmwgfx declares a
+          # MODULE_DEPEND on (drm, ttm, dmabuf) plus the kernel -- not all of
+          # ko-out, or drm_extra_helpers could satisfy a symbol vmwgfx has no
+          # dependency edge to. Reported, never gating.
+          if [ -f /tmp/drm-kmod/vmwgfx/vmwgfx.ko ]; then
+            SC=/tmp/vmwgfx-symcheck
+            rm -rf "$SC"
+            for m in vmwgfx drm ttm dmabuf; do
+              src=/tmp/ko-out/$m.ko
+              [ "$m" = vmwgfx ] && src=/tmp/drm-kmod/vmwgfx/vmwgfx.ko
+              [ -f "$src" ] || { echo "symcheck: no $m.ko" >> /tmp/vmwgfx-probe.log; continue; }
+              mkdir -p "$SC/$m.kext/Contents/MacOS"
+              cp "$src" "$SC/$m.kext/Contents/MacOS/$m"
+            done
+            {
+              echo "=== vmwgfx load-time symbol check (kernel + drm, ttm, dmabuf) ==="
+              python3 "$GITHUB_WORKSPACE/nbkm-tools/tools/check-kext-symbols.py" \
+                "$KERNEL_SDK/kernel.symbols" "$SC" 2>&1
+            } >> /tmp/vmwgfx-probe.log
+          fi
+          exit 0
+
+      - name: PROBE vmwgfx gap summary (#842)
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          L=/tmp/vmwgfx-probe.log
+          [ -f "$L" ] || { echo "no probe log"; exit 0; }
+          echo "=== did it LINK? (${{ matrix.target }})"
+          if [ -f /tmp/drm-kmod/vmwgfx/vmwgfx.ko ]; then
+            echo "VMWGFX-OK: vmwgfx.ko built"
+            ls -lh /tmp/drm-kmod/vmwgfx/vmwgfx.ko
+          else
+            echo "VMWGFX-INCOMPLETE -- measured gaps follow (this is the deliverable)"
+          fi
+          echo
+          echo "===================== TOTALS ====================="
+          # BOTH spellings: a missing header is ": fatal error:".
+          printf "  errors:            %s\n" "$(grep -cE ': (fatal )?error:' $L)"
+          printf "  missing headers:   %s\n" "$(grep -c 'file not found' $L)"
+          printf "  implicit decls:    %s\n" "$(grep -c 'call to undeclared function' $L)"
+          printf "  undeclared idents: %s\n" "$(grep -c 'use of undeclared identifier' $L)"
+          printf "  incomplete types:  %s\n" "$(grep -c 'incomplete type' $L)"
+          printf "  no member named:   %s\n" "$(grep -c 'no member named' $L)"
+          printf "  undefined symbols: %s\n" "$(grep -cE 'undefined (reference to |symbol: )' $L)"
+          echo
+          echo "===== COVERAGE: objects built, of 38 sources ====="
+          ls /tmp/drm-kmod/vmwgfx/ 2>/dev/null | grep -c '\.o$'
+          echo "--- sources with NO object:"
+          for c in /tmp/drm-kmod/drivers/gpu/drm/vmwgfx/*.c /tmp/drm-kmod/vmwgfx/*.c; do
+            b=$(basename "$c" .c)
+            [ "$b" = vmwgfx_msg ] && continue
+            [ -f "/tmp/drm-kmod/vmwgfx/$b.o" ] || echo "    $b.c"
+          done
+          echo
+          echo "============== MISSING HEADERS (unique) =============="
+          grep -oE "fatal error: '[^']+' file not found" $L | sort -u | head -40
+          echo
+          echo "======== UNDECLARED FUNCTIONS (unique) ========"
+          grep -o "call to undeclared function '[^']*'" $L | sed "s/.*'\(.*\)'/\1/" | sort -u | head -120
+          echo
+          echo "======== UNDECLARED IDENTIFIERS (unique) ========"
+          grep -o "use of undeclared identifier '[^']*'" $L | sed "s/.*'\(.*\)'/\1/" | sort -u | head -80
+          echo
+          echo "============== NO MEMBER NAMED (unique) =============="
+          grep -o "no member named '[^']*' in '[^']*'" $L | sort -u | head -60
+          echo
+          echo "============== INCOMPLETE TYPES (unique) =============="
+          grep -oE "incomplete type '[^']+'" $L | sort -u | head -30
+          echo
+          echo "============== UNDEFINED SYMBOLS AT LINK =============="
+          grep -oE "undefined (reference to |symbol: )[^ ]+" $L | sort -u | head -80
+          echo
+          echo "===== LOAD-TIME SYMBOLS (only meaningful once it links) ====="
+          # The vmwgfx block of the symbol gate's output: its OK/FAIL line and
+          # the unresolved names under it. The peers' own lines are noise here
+          # (drm.ko legitimately needs modules outside this throwaway set).
+          awk '/^(FAIL|  OK) vmwgfx/ {p=1; print; next} p && /^    / {print; next} {p=0}' $L | head -200
+          echo
+          echo "============== ERRORS PER FILE =============="
+          grep -E ': (fatal )?error:' $L | sed -E 's/^([^:]+):[0-9]+:[0-9]+: .*/\1/' | sed 's|.*/||' | sort | uniq -c | sort -rn | head -50
+          echo
+          echo "============== FIRST 80 RAW ERRORS =============="
+          grep -E ': (fatal )?error:' $L | head -80
+          exit 0
+
+      - name: Upload vmwgfx probe log (#842)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmwgfx-probe-log-${{ matrix.target }}
+          path: /tmp/vmwgfx-probe.log
+          if-no-files-found: ignore
+
       - name: Generate graphics IOKitPersonalities from drm-kmod source
         run: |
           set -eu

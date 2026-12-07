@@ -336,6 +336,17 @@ int vmw_irq_install(struct vmw_private *dev_priv)
 
 	nvec = pci_alloc_irq_vectors(pdev, 1, VMWGFX_MAX_NUM_IRQS,
 				     PCI_IRQ_ALL_TYPES);
+#ifdef __FreeBSD__
+	/*
+	 * LinuxKPI's pci_alloc_irq_vectors() returns -ENOSPC from its MSI
+	 * branch when the device has no MSI capability, without going on to
+	 * INTx as Linux does. VirtualBox's VMSVGA has neither MSI nor MSI-X
+	 * (attach failed with "IRQ's are unavailable, nvec: -28"), so ask
+	 * again for the legacy interrupt alone.
+	 */
+	if (nvec <= 0)
+		nvec = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_INTX);
+#endif
 
 	if (nvec <= 0) {
 		drm_err(&dev_priv->drm,

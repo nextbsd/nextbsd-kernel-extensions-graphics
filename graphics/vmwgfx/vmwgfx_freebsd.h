@@ -110,12 +110,78 @@ vmw_fbsd_devm_memremap(struct device *dev, resource_size_t offset, size_t size,
 #endif
 
 /*
+ * <linux/io.h>: devm_ioremap(). LinuxKPI declares it as an inline that
+ * returns NULL unconditionally, so on SVGA3 (arm64, registers in a memory
+ * BAR) attach failed with "Failed mapping registers mmio memory". Seen on a
+ * VirtualBox arm64 guest. <linux/io.h> is included first so the macro below
+ * lands after LinuxKPI's own definition instead of rewriting it.
+ */
+#include <linux/io.h>
+
+static inline void
+vmw_fbsd_iounmap_action(void *addr)
+{
+	iounmap(addr);
+}
+
+static inline void *
+vmw_fbsd_devm_ioremap(struct device *dev, resource_size_t offset,
+    resource_size_t size)
+{
+	void *addr;
+
+	addr = ioremap(offset, size);
+	if (addr == NULL)
+		return (NULL);
+	if (lkpi_devm_add_action(dev, vmw_fbsd_iounmap_action, addr) != 0) {
+		iounmap(addr);
+		return (NULL);
+	}
+	return (addr);
+}
+#undef devm_ioremap
+#define	devm_ioremap(dev, offset, size)	\
+	vmw_fbsd_devm_ioremap(dev, offset, size)
+
+/*
+ * <linux/dmapool.h>: dma_pool_zalloc(). LinuxKPI passes __GFP_ZERO (M_ZERO)
+ * straight to uma_zalloc_arg() on the pool's cache zone, and UMA then zeroes
+ * the pool's own bookkeeping object -- the buffer address and DMA handle the
+ * constructor has just filled in -- instead of the buffer. The call returns
+ * NULL with a stale entry for DMA address 0 left in the pool's trie, and the
+ * next call panics: "pctrie_insert_lookup_strict: key 0 is already present".
+ * Seen at vmw_cmdbuf_man_create() on a VirtualBox arm64 guest. Allocate
+ * without the flag and zero the buffer here; the caller passes the entry size
+ * because struct dma_pool is opaque.
+ */
+#include <linux/dmapool.h>
+
+static inline void *
+vmw_fbsd_dma_pool_zalloc(struct dma_pool *pool, size_t size, gfp_t flags,
+    dma_addr_t *handle)
+{
+	void *p;
+
+	p = dma_pool_alloc(pool, flags & ~__GFP_ZERO, handle);
+	if (p != NULL)
+		memset(p, 0, size);
+	return (p);
+}
+
+/*
  * <linux/dma-mapping.h>: LinuxKPI's dma_set_max_seg_size() is a no-op that
  * returns success and there is no getter. The driver sets U32_MAX at load and
  * reads it back once, to size scatterlist segments; answer with what it set.
  */
 #ifndef dma_get_max_seg_size
-#define	dma_get_max_seg_size(dev)	((unsigned int)UINT_MAX)
+/*
+ * Rounded down to a page: LinuxKPI's __sg_alloc_table_from_pages() returns
+ * -EINVAL for a max_segment that is not page-aligned (Linux rounds it down
+ * itself), which failed every vmw_ttm_map_dma() -- "Unable to initialize
+ * guest Memory OBjects" at attach.
+ */
+#define	dma_get_max_seg_size(dev)	\
+	((unsigned int)(UINT_MAX & ~((unsigned int)PAGE_SIZE - 1)))
 #endif
 
 /*

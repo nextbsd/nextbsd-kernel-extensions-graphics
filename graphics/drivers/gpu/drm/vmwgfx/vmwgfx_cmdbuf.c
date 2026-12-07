@@ -874,8 +874,14 @@ static int vmw_cmdbuf_space_pool(struct vmw_cmdbuf_man *man,
 	if (ret)
 		return ret;
 
+#ifdef __FreeBSD__
+	/* See vmw_fbsd_dma_pool_zalloc() for why not dma_pool_zalloc(). */
+	header->cb_header = vmw_fbsd_dma_pool_zalloc(man->headers,
+	    sizeof(SVGACBHeader), GFP_KERNEL, &header->handle);
+#else
 	header->cb_header = dma_pool_zalloc(man->headers, GFP_KERNEL,
 					    &header->handle);
+#endif
 	if (!header->cb_header) {
 		ret = -ENOMEM;
 		goto out_no_cb_header;
@@ -921,8 +927,13 @@ static int vmw_cmdbuf_space_inline(struct vmw_cmdbuf_man *man,
 	if (WARN_ON_ONCE(size > VMW_CMDBUF_INLINE_SIZE))
 		return -ENOMEM;
 
+#ifdef __FreeBSD__
+	dheader = vmw_fbsd_dma_pool_zalloc(man->dheaders,
+	    sizeof(struct vmw_cmdbuf_dheader), GFP_KERNEL, &header->handle);
+#else
 	dheader = dma_pool_zalloc(man->dheaders, GFP_KERNEL,
 				  &header->handle);
+#endif
 	if (!dheader)
 		return -ENOMEM;
 

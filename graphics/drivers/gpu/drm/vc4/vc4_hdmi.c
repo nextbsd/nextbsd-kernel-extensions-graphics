@@ -133,7 +133,13 @@
  * Not a fix and not shippable: a forced connector reports a monitor whether or
  * not one is attached. It comes out once HPD reads correctly.
  */
-static int force_hotplug = 1;
+/*
+ * Both ports by default (#63): with only HDMI0 forced, a monitor in the other
+ * port got no picture. The firmware gives the one monitor's EDID to whichever
+ * port is asked, so both then report the same monitor; WindowServer shows the
+ * desktop on both (nextbsd/apps-windowserver#118).
+ */
+static int force_hotplug = 3;
 module_param(force_hotplug, int, 0644);
 /*
  * DEVIATION (#51): upstream has no MODULE_PARM_DESC for this parameter, and
@@ -141,7 +147,7 @@ module_param(force_hotplug, int, 0644);
  * symbol that only MODULE_PARM_DESC defines. Without it the module links and
  * then fails to load with ENOEXEC on linuxkpi_vc4_kms_force_hotplug_desc.
  */
-MODULE_PARM_DESC(force_hotplug, "Bitfield forcing hotplug detect; bit0 = HDMI0");
+MODULE_PARM_DESC(force_hotplug, "Bitfield forcing hotplug detect; bit0 = HDMI0, bit1 = HDMI1");
 
 static bool vc4_hdmi_supports_scrambling(struct vc4_hdmi *vc4_hdmi)
 {

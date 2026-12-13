@@ -82,6 +82,7 @@ struct bcm_dvp_softc {
 	struct resource		*mem_res;
 	struct mtx		 mtx;
 	struct clkdom		*clkdom;
+	const char		*parent_name;	/* stays referenced by the gates */
 };
 
 #define	DVP_RD4(sc, o)		bus_read_4((sc)->mem_res, (o))
@@ -210,6 +211,7 @@ bcm_dvp_attach(device_t dev)
 {
 	struct bcm_dvp_softc *sc = device_get_softc(dev);
 	struct clk_gate_def def;
+	clk_t parent;
 	int rid, i, error;
 	static const struct {
 		const char	*name;
@@ -238,15 +240,24 @@ bcm_dvp_attach(device_t dev)
 	}
 
 	/*
-	 * No parent is named. Gating does not need to know the rate, and vc4
-	 * asks these clocks to be enabled, never retuned.
+	 * The gates pass the DT's clocks[0] (the fixed 108 MHz clock) through,
+	 * as upstream's driver does. Gating alone would not need the parent,
+	 * but HDMI audio divides its MAI sample clock from the "audio" clock's
+	 * rate, and without a parent that rate reads 0 (#138).
 	 */
+	error = clk_get_by_ofw_index(dev, 0, 0, &parent);
+	if (error != 0) {
+		device_printf(dev, "no parent clock in the device tree\n");
+		goto fail;
+	}
+	sc->parent_name = clk_get_name(parent);
+
 	for (i = 0; i < DVP_NCLOCKS; i++) {
 		memset(&def, 0, sizeof(def));
 		def.clkdef.id = i;
 		def.clkdef.name = gates[i].name;
-		def.clkdef.parent_names = NULL;
-		def.clkdef.parent_cnt = 0;
+		def.clkdef.parent_names = &sc->parent_name;
+		def.clkdef.parent_cnt = 1;
 		def.offset = DVP_MISC_CONFIG;
 		def.shift = gates[i].shift;
 		def.mask = 1;

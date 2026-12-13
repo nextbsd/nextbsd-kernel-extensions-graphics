@@ -5,18 +5,18 @@
  * The ASoC HDMI codec interface. vc4_hdmi.c registers itself as an HDMI audio
  * codec so audio can be carried over the HDMI link.
  *
- * Types only, no implementation. HDMI audio does not work and cannot until
- * there is an ASoC equivalent on FreeBSD -- same position as
- * sound/dmaengine_pcm.h next to it. #51 is scoped display-only; this exists so
- * the display path compiles rather than stopping at this include.
+ * Types only, no implementation: there is no ASoC on FreeBSD. The sound(4)
+ * driver in vc4_kms/vc4_hdmi_snd.c calls the codec callbacks directly and
+ * fills struct hdmi_codec_params itself (#138); the ops/pdata structures stay
+ * for upstream's ASoC code, which is not built.
  *
- * Structure layouts follow upstream so the driver's initialisers still make
- * sense to read, but nothing consumes them.
+ * Structure layouts follow upstream.
  */
 #ifndef _LINUXKPI_SOUND_HDMI_CODEC_H_
 #define	_LINUXKPI_SOUND_HDMI_CODEC_H_
 
 #include <linux/types.h>
+#include <linux/hdmi.h>
 
 struct device;
 struct snd_soc_component;
@@ -32,9 +32,23 @@ struct hdmi_codec_daifmt {
 	unsigned int	bit_fmt;
 };
 
+/*
+ * The IEC 60958 channel status and the CEA-861 audio infoframe, which the
+ * prepare callback reads (nextbsd-kernel-extensions-graphics#138: the sound(4)
+ * driver fills them in instead of hdmi-codec).
+ */
+#define	IEC958_AES0_NONAUDIO	(1 << 1)
+
+struct snd_aes_iec958 {
+	unsigned char	status[24];
+	unsigned char	subcode[147];
+	unsigned char	pad;
+	unsigned char	dig_subframe[4];
+};
+
 struct hdmi_codec_params {
-	int		iec;
-	int		cea;
+	struct hdmi_audio_infoframe cea;
+	struct snd_aes_iec958 iec;
 	unsigned int	sample_rate;
 	unsigned int	sample_width;
 	unsigned int	channels;

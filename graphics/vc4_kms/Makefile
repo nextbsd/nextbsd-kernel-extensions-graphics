@@ -72,6 +72,14 @@ SRCS+=	\
 	vc4_hdmi_newbus.c \
 	vc4_master_newbus.c
 
+# HDMI audio (#138): the BCM2712 DMA4 channels that feed the MAI FIFO, and the
+# sound(4) pcm device that replaces upstream's ASoC card. Plain FreeBSD
+# drivers, BSD-licensed, built without the LinuxKPI force-includes below.
+SRCS+=	\
+	bcm2712_dma.c \
+	vc4_hdmi_snd.c
+VC4_BSD_SRCS=	bcm2712_dma.c vc4_hdmi_snd.c
+
 SRCS	+=			\
 	opt_acpi.h		\
 	opt_drm.h		\
@@ -86,7 +94,11 @@ SRCS	+=			\
 	pci_if.h		\
 	ofw_bus_if.h		\
 	vnode_if.h		\
-	clknode_if.h
+	clknode_if.h		\
+	channel_if.h		\
+	feeder_if.h		\
+	mixer_if.h		\
+	opt_snd.h
 
 # clknode_if.h is GENERATED from dev/clk/clknode_if.m. linux/clk.h includes
 # dev/clk/clk.h, which includes it, so without this every file that touches
@@ -147,6 +159,8 @@ CFLAGS+= '-DLINUXKPI_PARAM_PREFIX=vc4_kms_' -DDRM_SYSCTL_PARAM_PREFIX=_${KMOD}
 # drm_print_regset32() goes with them. Turning the option off compiles the
 # calls out instead, which is what the #ifdef CONFIG_DEBUG_FS guards are for.
 CFLAGS+= ${KCONFIG:NDEBUG_FS:C/(.*)/-DCONFIG_\1/}
+# HDMI audio through sound(4) instead of ASoC (#138).
+CFLAGS+= -DCONFIG_DRM_VC4_HDMI_AUDIO=1
 CFLAGS+= -DCONFIG_RASPBERRYPI_FIRMWARE=1
 CFLAGS+= -DCONFIG_MMU=1
 
@@ -168,7 +182,7 @@ CFLAGS+= -DCONFIG_MMU=1
 #
 # vc4_kms ONLY. vc4_fkms does not use either symbol, and leaving it out keeps
 # fkms byte-for-byte unaffected by this change.
-CFLAGS+= -include ${.CURDIR:H}/lkpi/lkpi_drm.h
+LKPI_FORCE_INCLUDES+= -include ${.CURDIR:H}/lkpi/lkpi_drm.h
 
 # These three talk to newbus and busdma, so they need FreeBSD's struct resource
 # from sys/rman.h -- not LinuxKPI's identically named one from
@@ -187,7 +201,11 @@ CFLAGS.vc4_crtc_newbus.c+=	-DLKPI_NO_IOPORT
 CFLAGS.vc4_hdmi_newbus.c+=	-DLKPI_NO_IOPORT
 CFLAGS.vc4_master_newbus.c+=	-DLKPI_NO_IOPORT
 
-CFLAGS+= -include ${.CURDIR:H}/include/kunit/test-bug.h
+LKPI_FORCE_INCLUDES+= -include ${.CURDIR:H}/include/kunit/test-bug.h
+
+# Every LinuxKPI translation unit gets them; the BSD ones must not, since the
+# Linux definitions they pull in collide with sys/ and dev/sound/.
+CFLAGS+= ${"${VC4_BSD_SRCS:M${.IMPSRC:T}}" == "":?${LKPI_FORCE_INCLUDES}:}
 
 # Same narrowing pattern as the fkms probe: of_device_id::data is a
 # const void * and drivers cast it to a per-variant enum.

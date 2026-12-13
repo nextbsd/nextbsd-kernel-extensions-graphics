@@ -113,6 +113,14 @@ struct vc4_hdmi_audio {
 	struct hdmi_audio_infoframe infoframe;
 	struct platform_device *codec_pdev;
 	bool streaming;
+#ifdef __FreeBSD__
+	/*
+	 * DEVIATION (nextbsd-kernel-extensions-graphics#138): the sound(4)
+	 * pcm device that stands in for the ASoC card, from
+	 * vc4_hdmi_snd_attach().
+	 */
+	void *bsd_snd;
+#endif
 };
 
 /* General HDMI hardware state. */

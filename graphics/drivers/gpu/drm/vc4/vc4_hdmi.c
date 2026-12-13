@@ -62,6 +62,9 @@
 #include "vc4_hdmi.h"
 #include "vc4_hdmi_regs.h"
 #include "vc4_regs.h"
+#if defined(__FreeBSD__) && defined(CONFIG_DRM_VC4_HDMI_AUDIO)
+#include "vc4_hdmi_snd.h"	/* #138: the sound(4) side of HDMI audio */
+#endif
 
 #define VC5_HDMI_HORZA_HFP_SHIFT		16
 #define VC5_HDMI_HORZA_HFP_MASK			VC4_MASK(28, 16)
@@ -2062,23 +2065,22 @@ static bool vc5_hdmi_hp_detect(struct vc4_hdmi *vc4_hdmi)
 }
 
 /*
- * DEVIATION (nextbsd-kernel-extensions-graphics#51): HDMI audio is not built.
+ * DEVIATION (nextbsd-kernel-extensions-graphics#51, #138): HDMI audio without
+ * ASoC.
  *
- * Everything from here to vc4_hdmi_audio_init() is the ASoC codec: MAI clock
- * setup, the DAI ops, the snd_soc_component_driver, and the card/link
- * registration. It needs a working ALSA SoC core -- snd_soc_pcm_runtime,
- * snd_soc_dai, the SNDRV_PCM_* rate and format constants, IEC958 framing --
- * none of which exists on FreeBSD. Stubbing that surface would mean inventing
- * a dozen types and twenty constants for code that can never run, since there
- * is no ALSA core for it to register a card with.
+ * Upstream registers an ASoC card here: the MAI is the CPU DAI, these
+ * callbacks are an hdmi-codec, and snd_dmaengine_pcm feeds the FIFO. FreeBSD
+ * has no ALSA SoC core, so on FreeBSD the card registration -- the DAI ops,
+ * the snd_soc_component_driver, get_eld/hook_plugged_cb and upstream's
+ * vc4_hdmi_audio_init() -- is not built. The register programming stays as
+ * upstream wrote it (MAI clock and format, N/CTS, the audio infoframe), and a
+ * sound(4) pcm device (vc4_kms/vc4_hdmi_snd.c) calls startup, prepare and
+ * shutdown directly and does the DMA and IEC 60958 framing itself.
  *
  * Upstream guards CEC with CONFIG_DRM_VC4_HDMI_CEC but leaves audio
- * unconditional, so there is no existing switch to reuse; this introduces one.
- * Define CONFIG_DRM_VC4_HDMI_AUDIO to build it, once there is something for it
- * to talk to.
- *
- * Display is unaffected. vc4_hdmi_audio_init()'s only caller checks its return
- * and the stub reports success, so the probe path is unchanged.
+ * unconditional, so there is no existing switch to reuse; #51 introduced
+ * CONFIG_DRM_VC4_HDMI_AUDIO. Without it vc4_hdmi_audio_init() is a stub that
+ * reports success, so the display path is the same either way.
  */
 #if defined(CONFIG_DRM_VC4_HDMI_AUDIO)
 /* HDMI audio codec callbacks */
@@ -2138,12 +2140,14 @@ static void vc4_hdmi_set_n_cts(struct vc4_hdmi *vc4_hdmi, unsigned int samplerat
 	HDMI_WRITE(HDMI_CTS_1, cts);
 }
 
+#if !defined(__FreeBSD__)
 static inline struct vc4_hdmi *dai_to_hdmi(struct snd_soc_dai *dai)
 {
 	struct snd_soc_card *card = snd_soc_dai_get_drvdata(dai);
 
 	return snd_soc_card_get_drvdata(card);
 }
+#endif
 
 static bool vc4_hdmi_audio_can_stream(struct vc4_hdmi *vc4_hdmi)
 {
@@ -2416,6 +2420,7 @@ out:
 	return ret;
 }
 
+#if !defined(__FreeBSD__)
 static const struct snd_soc_component_driver vc4_hdmi_audio_cpu_dai_comp = {
 	.name = "vc4-hdmi-cpu-dai-component",
 	.legacy_dai_naming = 1,
@@ -2668,6 +2673,167 @@ static int vc4_hdmi_audio_init(struct vc4_hdmi *vc4_hdmi)
 	return ret;
 
 }
+#else	/* __FreeBSD__ */
+
+static int
+vc4_hdmi_bsd_snd_startup(void *hdmi)
+{
+	struct vc4_hdmi *vc4_hdmi = hdmi;
+
+	return (vc4_hdmi_audio_startup(&vc4_hdmi->pdev->dev, NULL));
+}
+
+static int
+vc4_hdmi_bsd_snd_prepare(void *hdmi, unsigned int rate, unsigned int channels,
+    const uint8_t *iec_status)
+{
+	struct vc4_hdmi *vc4_hdmi = hdmi;
+	struct hdmi_codec_daifmt daifmt = {};
+	struct hdmi_codec_params params = {};
+
+	/*
+	 * The MAI sample clock is divided from this one; upstream would
+	 * silently program a zero divider.
+	 */
+	if (clk_get_rate(vc4_hdmi->audio_clock) == 0) {
+		dev_err(&vc4_hdmi->pdev->dev, "HDMI audio clock has no rate\n");
+		return (-ENODEV);
+	}
+
+	params.sample_rate = rate;
+	params.sample_width = 24;
+	params.channels = channels;
+	memcpy(params.iec.status, iec_status, sizeof(params.iec.status));
+
+	/*
+	 * What hdmi-codec puts in the infoframe for plain PCM: everything
+	 * "refer to stream header", speakers FL/FR.
+	 */
+	params.cea.type = HDMI_INFOFRAME_TYPE_AUDIO;
+	params.cea.version = 1;
+	params.cea.length = HDMI_AUDIO_INFOFRAME_SIZE;
+	params.cea.channels = channels;
+	params.cea.coding_type = HDMI_AUDIO_CODING_TYPE_STREAM;
+	params.cea.sample_size = HDMI_AUDIO_SAMPLE_SIZE_STREAM;
+	params.cea.sample_frequency = HDMI_AUDIO_SAMPLE_FREQUENCY_STREAM;
+	params.cea.channel_allocation = 0;
+
+	return (vc4_hdmi_audio_prepare(&vc4_hdmi->pdev->dev, NULL, &daifmt,
+	    &params));
+}
+
+static void
+vc4_hdmi_bsd_snd_shutdown(void *hdmi)
+{
+	struct vc4_hdmi *vc4_hdmi = hdmi;
+
+	vc4_hdmi_audio_shutdown(&vc4_hdmi->pdev->dev, NULL);
+}
+
+static bool
+vc4_hdmi_bsd_snd_has_sink(void *hdmi)
+{
+	struct vc4_hdmi *vc4_hdmi = hdmi;
+	bool ret;
+
+	/*
+	 * force_hotplug reports both ports connected, so the EDID decides:
+	 * the firmware returns one only for the port a display is on.
+	 */
+	mutex_lock(&vc4_hdmi->mutex);
+	ret = vc4_hdmi->connector.status == connector_status_connected &&
+	    vc4_hdmi_audio_can_stream(vc4_hdmi);
+	mutex_unlock(&vc4_hdmi->mutex);
+	return (ret);
+}
+
+static const struct vc4_hdmi_snd_ops vc4_hdmi_bsd_snd_ops = {
+	.startup = vc4_hdmi_bsd_snd_startup,
+	.prepare = vc4_hdmi_bsd_snd_prepare,
+	.shutdown = vc4_hdmi_bsd_snd_shutdown,
+	.has_sink = vc4_hdmi_bsd_snd_has_sink,
+};
+
+/* Stands in for hdmi-codec's jack callback. */
+static void
+vc4_hdmi_bsd_snd_plugged(struct device *dev, bool plugged)
+{
+	struct vc4_hdmi *vc4_hdmi = dev_get_drvdata(dev);
+
+	vc4_hdmi_snd_plugged(vc4_hdmi->audio.bsd_snd, plugged);
+}
+
+static void
+vc4_hdmi_bsd_snd_release(void *ptr)
+{
+	struct vc4_hdmi *vc4_hdmi = ptr;
+
+	mutex_lock(&vc4_hdmi->update_plugged_status_lock);
+	vc4_hdmi->plugged_cb = NULL;
+	vc4_hdmi->codec_dev = NULL;
+	mutex_unlock(&vc4_hdmi->update_plugged_status_lock);
+
+	vc4_hdmi_snd_detach(vc4_hdmi->audio.bsd_snd);
+	vc4_hdmi->audio.bsd_snd = NULL;
+}
+
+static int vc4_hdmi_audio_init(struct vc4_hdmi *vc4_hdmi)
+{
+	const struct vc4_hdmi_register *mai_data =
+		&vc4_hdmi->variant->registers[HDMI_MAI_DATA];
+	struct device *dev = &vc4_hdmi->pdev->dev;
+	struct vc4_hdmi_snd_args args = {};
+	struct resource *iomem;
+	int len;
+
+	/* From here to the MAI_DATA address, as upstream. */
+	if (!of_find_property(dev_of_node(dev), "dmas", &len) || !len) {
+		dev_warn(dev,
+			 "'dmas' DT property is missing or empty, no HDMI audio\n");
+		return 0;
+	}
+
+	if (mai_data->reg != VC4_HD) {
+		WARN_ONCE(true, "MAI isn't in the HD block\n");
+		return -EINVAL;
+	}
+
+	/*
+	 * The private LinuxKPI has only the by-name lookup; every BCM2711 and
+	 * BCM2712 HDMI node names its banks, and older parts are not built.
+	 */
+	iomem = platform_get_resource_byname(vc4_hdmi->pdev, IORESOURCE_MEM,
+					     "hd");
+	if (!iomem) {
+		return -EINVAL;
+	}
+
+	args.hdmi = vc4_hdmi;
+	args.ops = &vc4_hdmi_bsd_snd_ops;
+	args.port = vc4_hdmi->encoder.type - VC4_ENCODER_TYPE_HDMI0;
+	args.mai_data = iomem->start + mai_data->offset;
+
+	/*
+	 * Unlike upstream, a pcm device that fails to attach does not fail the
+	 * bind: the component master would then take both HDMI outputs and
+	 * the display down with it.
+	 */
+	vc4_hdmi->audio.bsd_snd = vc4_hdmi_snd_attach(dev->bsddev, &args);
+	if (vc4_hdmi->audio.bsd_snd == NULL) {
+		dev_err(dev, "Could not register sound card, no HDMI audio\n");
+		return 0;
+	}
+
+	mutex_lock(&vc4_hdmi->update_plugged_status_lock);
+	vc4_hdmi->plugged_cb = vc4_hdmi_bsd_snd_plugged;
+	vc4_hdmi->codec_dev = dev;
+	mutex_unlock(&vc4_hdmi->update_plugged_status_lock);
+
+	return devm_add_action_or_reset(dev, vc4_hdmi_bsd_snd_release,
+					vc4_hdmi);
+}
+#endif	/* __FreeBSD__ */
+
 #else	/* !CONFIG_DRM_VC4_HDMI_AUDIO */
 
 static int

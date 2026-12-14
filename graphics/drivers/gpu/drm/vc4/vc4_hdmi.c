@@ -585,6 +585,23 @@ static void vc4_hdmi_handle_hotplug(struct vc4_hdmi *vc4_hdmi,
 	}
 }
 
+/*
+ * Whether the firmware has an EDID for this port (#137). It returns one only
+ * for the port a display is on; for the other it comes back all zeroes, which
+ * fails the header check.
+ */
+static bool
+vc4_hdmi_fw_has_edid(struct vc4_hdmi *vc4_hdmi)
+{
+	static const u8 header[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+	u8 block[128];
+
+	if (vc4_hdmi_fw_get_edid_block(vc4_hdmi, block, 0, sizeof(block)) != 0) {
+		return (false);
+	}
+	return (memcmp(block, header, sizeof(header)) == 0);
+}
+
 static int vc4_hdmi_connector_detect_ctx(struct drm_connector *connector,
 					 struct drm_modeset_acquire_ctx *ctx,
 					 bool force)
@@ -611,9 +628,19 @@ static int vc4_hdmi_connector_detect_ctx(struct drm_connector *connector,
 		return connector_status_unknown;
 	}
 
-	if (force_hotplug & BIT(vc4_hdmi->encoder.type - VC4_ENCODER_TYPE_HDMI0))
-		status = connector_status_connected;
-	else if (vc4_hdmi->hpd_gpio) {
+	if (force_hotplug & BIT(vc4_hdmi->encoder.type - VC4_ENCODER_TYPE_HDMI0)) {
+		/*
+		 * #137: forcing both ports (#63) made the empty one connected
+		 * too, with fallback modes only, and X mirrored it with the
+		 * real monitor at 1024x768. Without a DDC adapter the EDID
+		 * comes from the firmware, which knows which port has a
+		 * display, so that decides; vc4_hdmi_bsd_snd_has_sink() goes
+		 * by the same rule.
+		 */
+		if (vc4_hdmi->ddc != NULL || vc4_hdmi_fw_has_edid(vc4_hdmi)) {
+			status = connector_status_connected;
+		}
+	} else if (vc4_hdmi->hpd_gpio) {
 		if (gpiod_get_value_cansleep(vc4_hdmi->hpd_gpio))
 			status = connector_status_connected;
 	} else {

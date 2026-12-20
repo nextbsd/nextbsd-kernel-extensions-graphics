@@ -28,6 +28,7 @@
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/rman.h>
+#include <sys/sysctl.h>
 
 #include <machine/bus.h>
 
@@ -142,6 +143,15 @@ static struct ofw_compat_data compat_data[] = {
 };
 
 static driver_t bcm2712_dma_driver;
+
+/*
+ * Safe mode for bisecting memory corruption on a new board: with 0 no stream
+ * ever starts the engine, so HDMI audio is silent but nothing is written.
+ */
+static int bcm2712_dma_enable = 1;
+SYSCTL_DECL(_hw_vc4_kms);
+SYSCTL_INT(_hw_vc4_kms, OID_AUTO, hdmi_audio_dma, CTLFLAG_RWTUN,
+    &bcm2712_dma_enable, 0, "Let HDMI audio start its DMA engine");
 
 /*
  * Read the "dma-ranges" of the bus the controller sits on. On BCM2711 the 40-bit
@@ -474,6 +484,9 @@ bcm2712_dma_start_cyclic(struct bcm2712_dma_chan *ch, bus_addr_t buf,
 		return (EINVAL);
 	}
 
+	if (bcm2712_dma_enable == 0) {
+		return (ENODEV);
+	}
 	dst = bcm2712_dma_to_bus(ch->sc, dev_addr);
 	burst = (ch->spec & SPEC_BURST) != 0 ? DMA40_XI_BURST_LEN(3) : 0;
 	ti = DMA40_TI_INTEN | DMA40_TI_D_DREQ |

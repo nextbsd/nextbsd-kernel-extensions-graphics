@@ -2922,7 +2922,19 @@ static int vc4_hdmi_hotplug_init(struct vc4_hdmi *vc4_hdmi)
 		if (ret)
 			goto no_hpd_irq;
 
-		connector->polled = DRM_CONNECTOR_POLL_HPD;
+		/*
+		 * DEVIATION: with a forced hotplug the interrupt thread above
+		 * does nothing, and which port has a display is decided by the
+		 * firmware EDID, which no interrupt reports. Keep polling then,
+		 * or a cable moved from one port to the other (or a monitor
+		 * plugged in later) would never be noticed on a board whose
+		 * kernel does have the interrupt controller.
+		 */
+		if (force_hotplug)
+			connector->polled = DRM_CONNECTOR_POLL_CONNECT |
+					    DRM_CONNECTOR_POLL_DISCONNECT;
+		else
+			connector->polled = DRM_CONNECTOR_POLL_HPD;
 	}
 
 	return 0;

@@ -117,13 +117,17 @@ struct bcm2712_dma_softc {
 	struct bcm2712_dma_chan	chan[DMA_MAXCHAN];
 };
 
+/*
+ * ocd_data is the mask of the 40-bit channels. BCM2712 has channels 6 to 11;
+ * BCM2711 has 11 to 14, in the second DMA node (dma@7e007b00) whose legacy
+ * sibling bcm2835_dma(4) already owns. HDMI audio takes the 40-bit channels
+ * on both, with the same register layout.
+ */
 static struct ofw_compat_data compat_data[] = {
-	{ "brcm,bcm2712-dma",	1 },
+	{ "brcm,bcm2712-dma",	0x0fc0 },
+	{ "brcm,bcm2711-dma",	0x7800 },
 	{ NULL,			0 }
 };
-
-/* On BCM2712 channels 6 to 11 are the 40-bit ones. */
-#define	BCM2712_DMA40_MASK	0x0fc0u
 
 static driver_t bcm2712_dma_driver;
 
@@ -182,7 +186,7 @@ bcm2712_dma_probe(device_t dev)
 	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0) {
 		return (ENXIO);
 	}
-	device_set_desc(dev, "BCM2712 DMA controller (40-bit channels)");
+	device_set_desc(dev, "BCM2711/BCM2712 DMA controller (40-bit channels)");
 	return (BUS_PROBE_DEFAULT);
 }
 
@@ -303,7 +307,7 @@ bcm2712_dma_attach(device_t dev)
 	first = (rman_get_start(sc->mem_res) / DMA_CHAN_SIZE) & 0xf;
 	sc->nchan = MIN(rman_get_size(sc->mem_res) / DMA_CHAN_SIZE,
 	    DMA_MAXCHAN);
-	mask &= BCM2712_DMA40_MASK;
+	mask &= ofw_bus_search_compatible(dev, compat_data)->ocd_data;
 	if ((mask & (((1u << sc->nchan) - 1) << first)) == 0) {
 		/* Only legacy channels here; leave them to whoever owns them. */
 		error = ENXIO;

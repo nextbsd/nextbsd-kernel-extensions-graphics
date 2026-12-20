@@ -61,6 +61,10 @@ on:
         default: ''
 
 env:
+  # The release this build publishes, and takes the other repositories' builds
+  # from: `continuous` on main, `beta-build` on the beta branch
+  # (nextbsd/nextbsd#796). The file is the same on both branches.
+  BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
   FREEBSD_BRANCH: releng/15.0
   # Modules that MUST build. A missing .ko for one of these fails the job.
   #
@@ -123,7 +127,7 @@ jobs:
           - target: arm64
             target_arch: aarch64
     container:
-      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-${{ (github.event.client_payload.fbsd_sha || inputs.fbsd_sha) && format('fbsd-{0}', github.event.client_payload.fbsd_sha || inputs.fbsd_sha) || 'latest' }}
+      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-${{ (github.event.client_payload.fbsd_sha || inputs.fbsd_sha) && format('fbsd-{0}', github.event.client_payload.fbsd_sha || inputs.fbsd_sha) || (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'latest' }}
     steps:
       - name: Checkout tools
         uses: actions/checkout@v4
@@ -1676,7 +1680,7 @@ jobs:
       # /usr/src via the cross toolchain when they are not on PATH; the
       # nextbsd-toolchain image provides both (same image the userland lane
       # assembles in).
-      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-latest
+      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-${{ (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'latest' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -1698,18 +1702,18 @@ jobs:
         run: |
           set -eu
           mkdir -p art seed
-          gh release download continuous -R nextbsd/nextbsd-freebsd-compat \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-freebsd-compat \
             --pattern "nextbsd-base-${ARCH}.tar.gz" --dir art --clobber
-          gh release download continuous -R nextbsd/nextbsd-kernel \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-kernel \
             --pattern "nextbsd-kernel-${ARCH}.tar.gz" --dir art --clobber
-          gh release download continuous -R nextbsd/nextbsd-userland \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-userland \
             --pattern "nextbsd-userland-${ARCH}.tar.gz" --dir art --clobber
           # contrib (sudo/zsh/pico) is best-effort: a mid-flight rebuild of an
           # unrelated component must not gate the kext lane.
-          gh release download continuous -R nextbsd/nextbsd-contrib \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-contrib \
             --pattern "nextbsd-contrib-${ARCH}.tar.gz" --dir art --clobber || true
           # pkg-free /etc seed (the API tarball needs no git in the container).
-          gh api repos/nextbsd/nextbsd-overlays/tarball/main > /tmp/overlays.tar.gz
+          gh api repos/nextbsd/nextbsd-overlays/tarball/${{ (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'main' }} > /tmp/overlays.tar.gz
           tar -C seed --strip-components=1 -xzf /tmp/overlays.tar.gz
           # The PR's kext artifact is a directory tree; the shared assembly
           # takes tarballs, so re-tar from the kext root (kexts at top level,
@@ -1828,9 +1832,9 @@ jobs:
   # latest main run artifact. Single non-matrix job (collects both arches,
   # publishes once — no release-creation race). PRs build but never reach here.
   publish:
-    name: publish continuous
+    name: publish
     needs: [drm-kmod]
-    if: github.ref == 'refs/heads/main'
+    if: (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/beta' && github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1984,11 +1988,11 @@ jobs:
           done
 
       # Stable asset names → each publish overwrites in place; no stale pileup.
-      - name: Publish to continuous release
+      - name: Publish to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: continuous
-          name: Continuous graphics kexts build
+          tag_name: ${{ env.BUILD_RELEASE }}
+          name: ${{ env.BUILD_RELEASE == 'beta-build' && 'Beta' || 'Continuous' }} graphics kexts build
           body: |
             Rolling graphics kext build, refreshed on every successful `main` build.
             `graphics-kexts-<arch>.tar.gz` (the drm-kmod

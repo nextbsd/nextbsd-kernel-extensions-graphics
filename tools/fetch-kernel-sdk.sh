@@ -29,7 +29,7 @@ T=${1:?usage: fetch-kernel-sdk.sh <target> [dest]}
 DEST=${2:-/opt/kernel-sdk}
 
 tmp=$(mktemp -d)
-gh release download continuous -R nextbsd/nextbsd-kernel \
+gh release download "${BUILD_RELEASE:-continuous}" -R nextbsd/nextbsd-kernel \
 	--pattern "kernel-sdk-$T.tar.gz" --dir "$tmp" --clobber
 mkdir -p "$(dirname "$DEST")"
 rm -rf "$DEST"
@@ -67,7 +67,7 @@ case $K in
 esac
 
 if [ -n "${DISPATCHED_SHA:-}" ] && [ "$K" != unknown ] && [ "$DISPATCHED_SHA" != "$K" ]; then
-	echo "::warning::kernel-updated was for $DISPATCHED_SHA, but continuous is now $K; building against $K"
+	echo "::warning::kernel-updated was for $DISPATCHED_SHA, but ${BUILD_RELEASE:-continuous} is now $K; building against $K"
 fi
 mkdir -p /tmp/kernel-build-id
 echo "$KID" > /tmp/kernel-build-id/KERNEL-BUILD-ID

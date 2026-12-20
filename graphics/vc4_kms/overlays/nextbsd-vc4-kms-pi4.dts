@@ -1,0 +1,92 @@
+/*
+ * Enable the full VC4 KMS display pipeline on the Raspberry Pi 4 family
+ * (BCM2711: Pi 4 B, 400, CM4) for VideoCore6KMS.kext.
+ *
+ * The stock bcm2711 device tree ships every display block disabled and
+ * Raspberry Pi's own vc4-kms-v3d-pi4 overlay turns them on for Linux. This is
+ * the equivalent for NextBSD, and it is the counterpart of nextbsd-vc4-kms
+ * for the Pi 5, whose base tree already has dvp enabled.
+ *
+ * dvp (clock@7ef00000, brcm,brcm2711-dvp) is the one that is easy to miss: it
+ * is the reset controller both HDMI blocks name in "resets = <&dvp N>" and the
+ * provider of their audio clock. While it is disabled BcmDVP never attaches
+ * and the HDMI bind fails with
+ *
+ *	vc40: [drm] *ERROR* Failed to get HDMI reset line: -19
+ *
+ * even though the kext is loaded (ENODEV is the missing reset provider).
+ *
+ * aon_intr carries the HDMI hotplug and CEC interrupts. Without a driver for
+ * it vc4_hdmi falls back to polling the connector, which is enough for moving
+ * a cable between the two ports. A kernel that claims brcm,l2-intc on the
+ * Pi 4 makes the interrupts real.
+ *
+ * Deliberately left disabled:
+ *	txp, vec, dsi, dpi  no output driver in VideoCore6KMS
+ *	ddc0, ddc1          no i2c driver for brcm,bcm2711-hdmi-i2c; the EDID
+ *	                    comes from the firmware instead, see vc4_hdmi.c
+ *
+ * Use one of nextbsd-vc4-kms-pi4 or the Pi 5 overlay, never both, and never
+ * together with the firmware KMS overlay.
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2711";
+
+	/* The master. */
+	fragment@0 {
+		target = <&vc4>;
+		__overlay__ { status = "okay"; };
+	};
+
+	fragment@1 {
+		target = <&hvs>;
+		__overlay__ { status = "okay"; };
+	};
+
+	/* All five pixelvalves; which one feeds which port is up to the HVS. */
+	fragment@2 {
+		target = <&pixelvalve0>;
+		__overlay__ { status = "okay"; };
+	};
+	fragment@3 {
+		target = <&pixelvalve1>;
+		__overlay__ { status = "okay"; };
+	};
+	fragment@4 {
+		target = <&pixelvalve2>;
+		__overlay__ { status = "okay"; };
+	};
+	fragment@5 {
+		target = <&pixelvalve3>;
+		__overlay__ { status = "okay"; };
+	};
+	fragment@6 {
+		target = <&pixelvalve4>;
+		__overlay__ { status = "okay"; };
+	};
+
+	/* Both HDMI controllers, so a cable can move between the ports. */
+	fragment@7 {
+		target = <&hdmi0>;
+		__overlay__ { status = "okay"; };
+	};
+	fragment@8 {
+		target = <&hdmi1>;
+		__overlay__ { status = "okay"; };
+	};
+
+	/* HDMI reset lines and audio clocks, see above. */
+	fragment@9 {
+		target = <&dvp>;
+		__overlay__ { status = "okay"; };
+	};
+
+	/* HDMI hotplug and CEC interrupts. */
+	fragment@10 {
+		target = <&aon_intr>;
+		__overlay__ { status = "okay"; };
+	};
+};

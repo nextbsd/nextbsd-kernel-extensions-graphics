@@ -876,10 +876,14 @@ static void vc4_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	/* When feeding the transposer block the pixelvalve is unneeded and
 	 * should not be enabled.
+	 *
+	 * DEVIATION (#114): also when taking over. NOTIFY_DISPLAY_DONE makes
+	 * the Pi 4 firmware clear VIDEN (measured: PV_V_CONTROL 0x3 before,
+	 * 0x2 after, although the call reports -5), and without it the
+	 * pixelvalve sends no frames, so no vblank and no flip ever completes.
 	 */
-	if (!adopt)
-		CRTC_WRITE(PV_V_CONTROL,
-			   CRTC_READ(PV_V_CONTROL) | PV_VCONTROL_VIDEN);
+	CRTC_WRITE(PV_V_CONTROL,
+		   CRTC_READ(PV_V_CONTROL) | PV_VCONTROL_VIDEN);
 
 
 	if (vc4_encoder->post_crtc_enable)

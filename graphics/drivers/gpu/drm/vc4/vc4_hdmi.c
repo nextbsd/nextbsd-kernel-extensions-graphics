@@ -1863,8 +1863,11 @@ static void vc4_hdmi_encoder_post_crtc_enable(struct drm_encoder *encoder,
 	/*
 	 * DEVIATION (#114): an output taken over from the firmware already
 	 * runs; its video path, scheduler mode and FIFO are left alone (see
-	 * vc4_hdmi_encoder_pre_crtc_enable()), and only the packet RAM and
-	 * infoframes are taken into the driver's hands.
+	 * vc4_hdmi_encoder_pre_crtc_enable()), and only the packet RAM is
+	 * taken into the driver's hands. The firmware's infoframes stay: they
+	 * describe the colorspace conversion the firmware set up, which is
+	 * kept as well, so they are right for what is being sent. The driver
+	 * writes its own with the next modeset.
 	 */
 	if (vc4_hdmi->boot_running) {
 		vc4_hdmi->boot_running = false;
@@ -1873,12 +1876,10 @@ static void vc4_hdmi_encoder_post_crtc_enable(struct drm_encoder *encoder,
 		     VC4_HDMI_SCHEDULER_CONTROL_HDMI_ACTIVE)) {
 			spin_lock_irqsave(&vc4_hdmi->hw_lock, flags);
 			HDMI_WRITE(HDMI_RAM_PACKET_CONFIG,
+				   HDMI_READ(HDMI_RAM_PACKET_CONFIG) |
 				   VC4_HDMI_RAM_PACKET_ENABLE);
 			spin_unlock_irqrestore(&vc4_hdmi->hw_lock, flags);
 			vc4_hdmi->packet_ram_enabled = true;
-
-			drm_atomic_helper_connector_hdmi_update_infoframes(connector,
-									   state);
 		}
 		drm_dev_exit(idx);
 		goto out;

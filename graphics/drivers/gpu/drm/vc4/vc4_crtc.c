@@ -717,15 +717,13 @@ void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc)
  */
 static bool vc4_crtc_pv_timings(struct drm_crtc *crtc,
 				struct drm_encoder *encoder,
-				const struct drm_display_mode *mode, u32 pv[4])
+				const struct drm_display_mode *mode, u8 ppc,
+				u32 pv[4])
 {
-	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
 	struct vc4_encoder *vc4_encoder = to_vc4_encoder(encoder);
-	const struct vc4_pv_data *pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
 	bool is_hdmi = vc4_encoder->type == VC4_ENCODER_TYPE_HDMI0 ||
 		       vc4_encoder->type == VC4_ENCODER_TYPE_HDMI1;
 	u32 pixel_rep = ((mode->flags & DRM_MODE_FLAG_DBLCLK) && !is_hdmi) ? 2 : 1;
-	u8 ppc = pv_data->pixels_per_clock;
 
 	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
 		return false;
@@ -749,6 +747,33 @@ static bool vc4_crtc_pv_timings(struct drm_crtc *crtc,
 }
 
 /*
+ * DEVIATION (#114): whether the pixelvalve runs a mode with the given
+ * timings. The Pi 5 firmware drives its pixelvalves at two pixels per clock,
+ * where this driver uses one, so there the halved horizontal timings are the
+ * same mode.
+ */
+static bool vc4_crtc_pv_matches(struct drm_crtc *crtc,
+				struct drm_encoder *encoder,
+				const struct drm_display_mode *mode,
+				const u32 running[4])
+{
+	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
+	struct vc4_dev *vc4 = to_vc4_dev(crtc->dev);
+	const struct vc4_pv_data *pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
+	u32 pv[4];
+
+	if (!vc4_crtc_pv_timings(crtc, encoder, mode,
+	    pv_data->pixels_per_clock, pv))
+		return false;
+	if (memcmp(pv, running, sizeof(pv)) == 0)
+		return true;
+	if (vc4->gen < VC4_GEN_6_C || pv_data->pixels_per_clock != 1)
+		return false;
+	vc4_crtc_pv_timings(crtc, encoder, mode, 2, pv);
+	return (memcmp(pv, running, sizeof(pv)) == 0);
+}
+
+/*
  * DEVIATION (#114): whether a mode is the one the firmware ran on this CRTC
  * when the driver took it over. The pixel clock is not part of the pixelvalve
  * timings, so the encoder compares that.
@@ -759,12 +784,9 @@ bool vc4_crtc_boot_mode_matches(struct drm_crtc *crtc,
 {
 	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
 	struct drm_display_mode m = *mode;
-	u32 pv[4];
 
 	drm_mode_set_crtcinfo(&m, 0);
-	if (!vc4_crtc_pv_timings(crtc, encoder, &m, pv))
-		return false;
-	return (memcmp(pv, vc4_crtc->boot_pv, sizeof(pv)) == 0);
+	return (vc4_crtc_pv_matches(crtc, encoder, &m, vc4_crtc->boot_pv));
 }
 
 /*
@@ -776,19 +798,23 @@ static bool vc4_crtc_boot_timings_match(struct drm_crtc *crtc,
 					struct drm_crtc_state *state)
 {
 	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
+	const struct vc4_pv_data *pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
 	struct drm_display_mode *mode = &state->adjusted_mode;
-	u32 pv[4], horza, horzb, verta, vertb;
+	u32 pv[4], running[4], horza, horzb, verta, vertb;
 
-	if (!vc4_crtc_pv_timings(crtc, encoder, mode, pv))
+	running[0] = CRTC_READ(PV_HORZA);
+	running[1] = CRTC_READ(PV_HORZB);
+	running[2] = CRTC_READ(PV_VERTA);
+	running[3] = CRTC_READ(PV_VERTB);
+	if (vc4_crtc_pv_matches(crtc, encoder, mode, running))
+		return true;
+	if (!vc4_crtc_pv_timings(crtc, encoder, mode,
+	    pv_data->pixels_per_clock, pv))
 		return false;
 	horza = pv[0];
 	horzb = pv[1];
 	verta = pv[2];
 	vertb = pv[3];
-
-	if (CRTC_READ(PV_HORZA) == horza && CRTC_READ(PV_HORZB) == horzb &&
-	    CRTC_READ(PV_VERTA) == verta && CRTC_READ(PV_VERTB) == vertb)
-		return true;
 
 	drm_info(crtc->dev, "[CRTC:%d:%s] mode " DRM_MODE_FMT " differs from the firmware's: HORZA 0x%08x HORZB 0x%08x VERTA 0x%08x VERTB 0x%08x, running 0x%08x 0x%08x 0x%08x 0x%08x (#114)\n",
 	    crtc->base.id, crtc->name, DRM_MODE_ARG(mode), horza, horzb,

@@ -581,26 +581,10 @@ strncpy_from_user(char *dst, const void __user *src, long count)
 }
 
 /*
- * vmemdup_user(): allocate and copy in one step, as Linux does. Returns an
- * ERR_PTR, not NULL, on failure -- callers test with IS_ERR(), so a shim that
- * returned NULL would sail past the check and fault on first use.
+ * vmemdup_user() and dma_sync_sgtable_for_device() come from LinuxKPI since
+ * releng/15.2 (linux/string.h, linux/dma-mapping.h); vmemdup_user()'s
+ * M_KMALLOC buffer is freed by kvfree(), which LinuxKPI maps to kfree().
  */
-static inline void *
-vmemdup_user(const void __user *src, size_t len)
-{
-	void *p;
-
-	p = vmalloc(len);
-	if (p == NULL)
-		return (ERR_PTR(-ENOMEM));
-
-	if (copy_from_user(p, src, len) != 0) {
-		vfree(p);
-		return (ERR_PTR(-EFAULT));
-	}
-
-	return (p);
-}
 
 /*
  * dma_fence_match_context(): Linux' version also walks a dma_fence_array, but
@@ -615,19 +599,6 @@ dma_fence_match_context(struct dma_fence *fence, uint64_t context)
 {
 
 	return (fence->context == context);
-}
-
-/*
- * dma_sync_sgtable_for_device(): linuxkpi has the per-scatterlist call but not
- * the sg_table wrapper. Linux defines the wrapper as exactly this, and
- * virtio-gpu needs it on the two paths that hand a freshly filled backing
- * store to the host.
- */
-static inline void
-dma_sync_sgtable_for_device(struct device *dev, struct sg_table *sgt,
-			    enum dma_data_direction dir)
-{
-	dma_sync_sg_for_device(dev, sgt->sgl, sgt->orig_nents, dir);
 }
 
 /*

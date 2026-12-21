@@ -60,6 +60,11 @@ This repo's own sources have one gate, `graphics/linuxkpi_virtio/linux_virtio.c:
 a new `< 16000xx` gate, or a `>= 16000xx` one without a 15.1 range beside it,
 needs a patch like 0008.
 
+Re-run for main's move to releng/15.2 (`__FreeBSD_version` 1502000 against
+NextBSD's 2701000, 2026-12-21): the same gates flip as at 1501000, so the
+table holds and nothing new needs a patch. The `beta` branch stays on 15.1.
+Also re-run it when the base moves, not only when `DRM_KMOD_REF` does.
+
 ## Name
 
 Modules are built here and packaged as `.kext` bundles; the assembled package

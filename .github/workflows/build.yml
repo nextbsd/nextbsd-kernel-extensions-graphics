@@ -65,7 +65,10 @@ env:
   # from: `continuous` on main, `beta-build` on the beta branch
   # (nextbsd/nextbsd#796). The file is the same on both branches.
   BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
-  FREEBSD_BRANCH: releng/15.0
+  # The FreeBSD base main builds on (Beta: releng/15.1). No step reads it:
+  # the kernel SDK (from nextbsd-kernel's build) carries the source. It is
+  # here so the base shows next to DRM_KMOD_REF when either moves.
+  FREEBSD_BRANCH: releng/15.2
   # Modules that MUST build. A missing .ko for one of these fails the job.
   #
   # The `continue-on-error: true` on each build step below is deliberate and

@@ -3853,7 +3853,12 @@ static int vc4_hdmi_runtime_resume(struct device *dev)
 	 * prevent such a case.
 	 */
 	rate = clk_get_rate(vc4_hdmi->hsm_clock);
-	if (!rate) {
+	/*
+	 * DEVIATION (#114): an output taken over from the firmware has its
+	 * HSM clock running whatever the firmware reports (0 on the Pi 4), and
+	 * setting a rate under the running block would disturb it.
+	 */
+	if (!rate && !vc4_hdmi->boot_running) {
 		/*
 		 * DEVIATION (#51): start the clock instead of giving up.
 		 *

@@ -697,6 +697,11 @@ void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc)
 
 	vc4_crtc->boot_running = true;
 	vc4_crtc->boot_channel = channel;
+	vc4_crtc->boot_pv[0] = CRTC_READ(PV_HORZA);
+	vc4_crtc->boot_pv[1] = CRTC_READ(PV_HORZB);
+	vc4_crtc->boot_pv[2] = CRTC_READ(PV_VERTA);
+	vc4_crtc->boot_pv[3] = CRTC_READ(PV_VERTB);
+	vc4_encoder->boot_crtc = crtc;
 	hvs->boot_outputs |= BIT(vc4_crtc->data->hvs_output);
 	hvs->boot_channels |= BIT(channel);
 
@@ -706,42 +711,80 @@ void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc)
 }
 
 /*
+ * DEVIATION (#114): the pixelvalve timings vc4_crtc_config_pv() would program
+ * for a mode. The arithmetic is config_pv's for a progressive mode; an
+ * interlaced one is never taken over.
+ */
+static bool vc4_crtc_pv_timings(struct drm_crtc *crtc,
+				struct drm_encoder *encoder,
+				const struct drm_display_mode *mode, u32 pv[4])
+{
+	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
+	struct vc4_encoder *vc4_encoder = to_vc4_encoder(encoder);
+	const struct vc4_pv_data *pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
+	bool is_hdmi = vc4_encoder->type == VC4_ENCODER_TYPE_HDMI0 ||
+		       vc4_encoder->type == VC4_ENCODER_TYPE_HDMI1;
+	u32 pixel_rep = ((mode->flags & DRM_MODE_FLAG_DBLCLK) && !is_hdmi) ? 2 : 1;
+	u8 ppc = pv_data->pixels_per_clock;
+
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+		return false;
+
+	pv[0] = VC4_SET_FIELD((mode->htotal - mode->hsync_end) * pixel_rep / ppc,
+			      PV_HORZA_HBP) |
+		VC4_SET_FIELD((mode->hsync_end - mode->hsync_start) * pixel_rep / ppc,
+			      PV_HORZA_HSYNC);
+	pv[1] = VC4_SET_FIELD((mode->hsync_start - mode->hdisplay) * pixel_rep / ppc,
+			      PV_HORZB_HFP) |
+		VC4_SET_FIELD(mode->hdisplay * pixel_rep / ppc,
+			      PV_HORZB_HACTIVE);
+	pv[2] = VC4_SET_FIELD(mode->crtc_vtotal - mode->crtc_vsync_end,
+			      PV_VERTA_VBP) |
+		VC4_SET_FIELD(mode->crtc_vsync_end - mode->crtc_vsync_start,
+			      PV_VERTA_VSYNC);
+	pv[3] = VC4_SET_FIELD(mode->crtc_vsync_start - mode->crtc_vdisplay,
+			      PV_VERTB_VFP) |
+		VC4_SET_FIELD(mode->crtc_vdisplay, PV_VERTB_VACTIVE);
+	return true;
+}
+
+/*
+ * DEVIATION (#114): whether a mode is the one the firmware ran on this CRTC
+ * when the driver took it over. The pixel clock is not part of the pixelvalve
+ * timings, so the encoder compares that.
+ */
+bool vc4_crtc_boot_mode_matches(struct drm_crtc *crtc,
+				struct drm_encoder *encoder,
+				const struct drm_display_mode *mode)
+{
+	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
+	struct drm_display_mode m = *mode;
+	u32 pv[4];
+
+	drm_mode_set_crtcinfo(&m, 0);
+	if (!vc4_crtc_pv_timings(crtc, encoder, &m, pv))
+		return false;
+	return (memcmp(pv, vc4_crtc->boot_pv, sizeof(pv)) == 0);
+}
+
+/*
  * DEVIATION (#114): whether the pixelvalve already runs the timings
- * vc4_crtc_config_pv() would program for this state. The arithmetic is
- * config_pv's for a progressive mode; an interlaced one is never taken over.
+ * vc4_crtc_config_pv() would program for this state.
  */
 static bool vc4_crtc_boot_timings_match(struct drm_crtc *crtc,
 					struct drm_encoder *encoder,
 					struct drm_crtc_state *state)
 {
 	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
-	struct vc4_encoder *vc4_encoder = to_vc4_encoder(encoder);
-	const struct vc4_pv_data *pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
 	struct drm_display_mode *mode = &state->adjusted_mode;
-	bool is_hdmi = vc4_encoder->type == VC4_ENCODER_TYPE_HDMI0 ||
-		       vc4_encoder->type == VC4_ENCODER_TYPE_HDMI1;
-	u32 pixel_rep = ((mode->flags & DRM_MODE_FLAG_DBLCLK) && !is_hdmi) ? 2 : 1;
-	u8 ppc = pv_data->pixels_per_clock;
-	u32 horza, horzb, verta, vertb;
+	u32 pv[4], horza, horzb, verta, vertb;
 
-	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+	if (!vc4_crtc_pv_timings(crtc, encoder, mode, pv))
 		return false;
-
-	horza = VC4_SET_FIELD((mode->htotal - mode->hsync_end) * pixel_rep / ppc,
-			      PV_HORZA_HBP) |
-		VC4_SET_FIELD((mode->hsync_end - mode->hsync_start) * pixel_rep / ppc,
-			      PV_HORZA_HSYNC);
-	horzb = VC4_SET_FIELD((mode->hsync_start - mode->hdisplay) * pixel_rep / ppc,
-			      PV_HORZB_HFP) |
-		VC4_SET_FIELD(mode->hdisplay * pixel_rep / ppc,
-			      PV_HORZB_HACTIVE);
-	verta = VC4_SET_FIELD(mode->crtc_vtotal - mode->crtc_vsync_end,
-			      PV_VERTA_VBP) |
-		VC4_SET_FIELD(mode->crtc_vsync_end - mode->crtc_vsync_start,
-			      PV_VERTA_VSYNC);
-	vertb = VC4_SET_FIELD(mode->crtc_vsync_start - mode->crtc_vdisplay,
-			      PV_VERTB_VFP) |
-		VC4_SET_FIELD(mode->crtc_vdisplay, PV_VERTB_VACTIVE);
+	horza = pv[0];
+	horzb = pv[1];
+	verta = pv[2];
+	vertb = pv[3];
 
 	if (CRTC_READ(PV_HORZA) == horza && CRTC_READ(PV_HORZB) == horzb &&
 	    CRTC_READ(PV_VERTA) == verta && CRTC_READ(PV_VERTB) == vertb)

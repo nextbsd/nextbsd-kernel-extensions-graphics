@@ -225,6 +225,14 @@ struct vc4_hdmi {
 	bool boot_running;
 
 	/**
+	 * @boot_tmds_rate: The TMDS character rate the firmware ran this
+	 * output at when the driver took it over, 0 once a display was
+	 * unplugged. Picks the firmware's mode as the preferred one; see
+	 * vc4_hdmi_prefer_boot_mode() (#114).
+	 */
+	unsigned long long boot_tmds_rate;
+
+	/**
 	 * @reset_pending: The block reset was held back at display start
 	 * because the other HDMI output was being taken over, and is done by
 	 * the first enable instead (#114).

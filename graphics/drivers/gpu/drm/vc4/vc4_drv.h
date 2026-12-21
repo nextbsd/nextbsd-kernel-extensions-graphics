@@ -589,6 +589,12 @@ struct vc4_encoder {
 	bool (*boot_adopt)(struct drm_encoder *encoder);
 	bool (*boot_matches)(struct drm_encoder *encoder,
 			     struct drm_atomic_state *state);
+
+	/*
+	 * The CRTC that ran this encoder for the firmware, so the connector
+	 * can offer the firmware's mode as the preferred one (#114).
+	 */
+	struct drm_crtc *boot_crtc;
 };
 
 #define to_vc4_encoder(_encoder)				\
@@ -712,6 +718,8 @@ struct vc4_crtc {
 	 */
 	bool boot_running;
 	unsigned int boot_channel;
+	/* PV_HORZA, PV_HORZB, PV_VERTA, PV_VERTB as the firmware left them. */
+	u32 boot_pv[4];
 };
 
 #define to_vc4_crtc(_crtc)					\
@@ -1060,6 +1068,9 @@ int vc4_bo_debugfs_init(struct drm_minor *minor);
 extern struct platform_driver vc4_crtc_driver;
 int vc4_crtc_disable_at_boot(struct drm_crtc *crtc);
 void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc);
+bool vc4_crtc_boot_mode_matches(struct drm_crtc *crtc,
+				struct drm_encoder *encoder,
+				const struct drm_display_mode *mode);
 int __vc4_crtc_init(struct drm_device *drm, struct platform_device *pdev,
 		    struct vc4_crtc *vc4_crtc, const struct vc4_crtc_data *data,
 		    struct drm_plane *primary_plane,

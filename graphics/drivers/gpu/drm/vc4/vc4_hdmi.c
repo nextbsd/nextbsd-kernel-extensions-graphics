@@ -561,6 +561,8 @@ static void vc4_hdmi_handle_hotplug(struct vc4_hdmi *vc4_hdmi,
 	mutex_unlock(&vc4_hdmi->update_plugged_status_lock);
 
 	if (status == connector_status_disconnected) {
+		/* DEVIATION (#114): another display may come next. */
+		vc4_hdmi->boot_tmds_rate = 0;
 		cec_phys_addr_invalidate(vc4_hdmi->cec_adap);
 		return;
 	}
@@ -655,6 +657,43 @@ static int vc4_hdmi_connector_detect_ctx(struct drm_connector *connector,
 	return status;
 }
 
+/*
+ * DEVIATION (#114): offer the mode the firmware runs as the preferred one, so
+ * that the console and X start in it and the output is taken over without a
+ * modeset. The firmware does not always pick the display's own preferred
+ * mode: the Pi 5 runs 1920x1080 on a display that prefers 1280x720, and
+ * switching to that turned the screen off for 0.7 s. Only while the display
+ * the firmware found stays plugged in.
+ */
+static void vc4_hdmi_prefer_boot_mode(struct vc4_hdmi *vc4_hdmi)
+{
+	struct drm_connector *connector = &vc4_hdmi->connector;
+	struct drm_encoder *encoder = &vc4_hdmi->encoder.base;
+	struct drm_crtc *crtc = vc4_hdmi->encoder.boot_crtc;
+	unsigned long long rate = vc4_hdmi->boot_tmds_rate;
+	struct drm_display_mode *mode, *boot_mode = NULL;
+
+	if (crtc == NULL || rate == 0)
+		return;
+
+	list_for_each_entry(mode, &connector->probed_modes, head) {
+		unsigned long long clock = (unsigned long long)mode->clock * 1000;
+		unsigned long long delta = clock > rate ? clock - rate : rate - clock;
+
+		if (delta <= rate / 2000 &&
+		    vc4_crtc_boot_mode_matches(crtc, encoder, mode)) {
+			boot_mode = mode;
+			break;
+		}
+	}
+	if (boot_mode == NULL)
+		return;
+
+	list_for_each_entry(mode, &connector->probed_modes, head)
+		mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+	boot_mode->type |= DRM_MODE_TYPE_PREFERRED;
+}
+
 static int vc4_hdmi_connector_get_modes(struct drm_connector *connector)
 {
 	struct vc4_hdmi *vc4_hdmi = connector_to_vc4_hdmi(connector);
@@ -683,6 +722,7 @@ static int vc4_hdmi_connector_get_modes(struct drm_connector *connector)
 
 	ret = drm_edid_connector_add_modes(connector);
 	drm_edid_free(drm_edid);
+	vc4_hdmi_prefer_boot_mode(vc4_hdmi);
 
 	if (!vc4->hvs->vc5_hdmi_enable_hdmi_20) {
 		struct drm_device *drm = connector->dev;
@@ -1983,6 +2023,7 @@ static bool vc4_hdmi_encoder_boot_adopt(struct drm_encoder *encoder)
 		return false;
 
 	vc4_hdmi->boot_running = true;
+	vc4_hdmi->boot_tmds_rate = rate;
 	drm_info(drm, "[ENCODER:%d:%s] firmware output running: VID_CTL 0x%08x, TMDS %llu Hz, HSM clock %lu Hz (#114)\n",
 	    encoder->base.id, encoder->name, vid_ctl, rate,
 	    clk_get_rate(vc4_hdmi->hsm_clock));

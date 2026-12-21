@@ -406,7 +406,18 @@ static int vc4_display_start(struct drm_device *drm)
 	drm_for_each_crtc(crtc, drm)
 		vc4_crtc_adopt_at_boot(crtc);
 
-	if (vc4->firmware) {
+	/*
+	 * Not when an output is being taken over (#114): although the call
+	 * returns -5 on the Pi 4, the firmware does release the display, and
+	 * that turns HDMI off -- measured, PV_V_CONTROL VIDEN cleared, its HVS
+	 * channel stopped, HDMI_VID_CTL disabled and the PHY lanes put in
+	 * reset (TX_PHY_RESET_CTL 0x30 -> 0x0f) -- which is the very signal
+	 * drop the takeover exists to avoid. The driver owns the output from
+	 * its first enable on regardless.
+	 */
+	if (vc4->hvs && vc4->hvs->boot_outputs) {
+		drm_info(drm, "Not sending NOTIFY_DISPLAY_DONE: taking over the firmware's output (#114)\n");
+	} else if (vc4->firmware) {
 		if (!firmware_kms() && notify_display_done) {
 			ret = rpi_firmware_property(vc4->firmware,
 						    RPI_FIRMWARE_NOTIFY_DISPLAY_DONE,

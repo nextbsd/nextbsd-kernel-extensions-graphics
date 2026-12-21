@@ -371,14 +371,16 @@ MODULE_PARM_DESC(notify_display_done,
  *	- the HDMI block reset in the hand-called runtime resume;
  *	- vc4_crtc_disable_at_boot(), then the fbdev_dma initial modeset.
  *
- * vc4 cannot adopt the firmware's mode, so the Darwin answer -- no modeset
- * until the window server -- means not touching the display at all until
- * something wants KMS. Bind now only builds the DRM device: card0 exists, the
- * IOKit entry is published, connectors are probed through the mailbox, and
- * the firmware keeps driving the boot console (bcm2835_fbd). The steps above
- * run, in their original order, from vc5_open() on the first open of card0:
- * the display server, or anything else that opens it. A getty-only boot
- * therefore never takes the display.
+ * The Darwin answer -- no modeset until the window server -- means not
+ * touching the display at all until something wants KMS. When it does, an
+ * output the firmware is still running is taken over rather than turned off,
+ * and kept as it is if the new mode is the firmware's (see
+ * vc4_crtc_adopt_at_boot()). Bind now only builds the DRM device: card0
+ * exists, the IOKit entry is published, connectors are probed through the
+ * mailbox, and the firmware keeps driving the boot console (bcm2835_fbd).
+ * The steps above run, in their original order, from vc5_open() on the first
+ * open of card0: the display server, or anything else that opens it. A
+ * getty-only boot therefore never takes the display.
  *
  * This is the same in every boot mode (verbose, single user, serial), which
  * is simpler than a verbose-only exception and changes nothing a serial
@@ -395,6 +397,14 @@ static int vc4_display_start(struct drm_device *drm)
 
 	if (vc4->display_started)
 		return 0;
+
+	/*
+	 * Before any of the steps below: record which outputs the firmware is
+	 * still running, so that they are taken over instead of turned off
+	 * (#114). See vc4_crtc_adopt_at_boot().
+	 */
+	drm_for_each_crtc(crtc, drm)
+		vc4_crtc_adopt_at_boot(crtc);
 
 	if (vc4->firmware) {
 		if (!firmware_kms() && notify_display_done) {

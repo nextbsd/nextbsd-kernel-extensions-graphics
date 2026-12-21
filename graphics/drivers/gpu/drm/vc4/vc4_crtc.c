@@ -551,7 +551,14 @@ static int vc4_crtc_disable(struct drm_crtc *crtc,
 	return 0;
 }
 
-int vc4_crtc_disable_at_boot(struct drm_crtc *crtc)
+/*
+ * DEVIATION (nextbsd-kernel-extensions-graphics#114): the detection half of
+ * vc4_crtc_disable_at_boot(), shared with vc4_crtc_adopt_at_boot(). Returns
+ * the encoder of a pixelvalve the firmware left running, and the HVS channel
+ * it reads from.
+ */
+static struct drm_encoder *vc4_crtc_running_output(struct drm_crtc *crtc,
+						   int *channelp)
 {
 	struct drm_device *drm = crtc->dev;
 	struct vc4_dev *vc4 = to_vc4_dev(drm);
@@ -559,10 +566,8 @@ int vc4_crtc_disable_at_boot(struct drm_crtc *crtc)
 	enum vc4_encoder_type encoder_type;
 	const struct vc4_pv_data *pv_data;
 	struct drm_encoder *encoder;
-	struct vc4_hdmi *vc4_hdmi;
 	unsigned encoder_sel;
 	int channel;
-	int ret;
 
 	if (!(of_device_is_compatible(dev_of_node(&vc4_crtc->pdev->dev),
 				      "brcm,bcm2711-pixelvalve2") ||
@@ -572,27 +577,47 @@ int vc4_crtc_disable_at_boot(struct drm_crtc *crtc)
 				      "brcm,bcm2712-pixelvalve0") ||
 	      of_device_is_compatible(dev_of_node(&vc4_crtc->pdev->dev),
 				      "brcm,bcm2712-pixelvalve1")))
-		return 0;
+		return NULL;
 
 
 	if (!(CRTC_READ(PV_CONTROL) & PV_CONTROL_EN))
-		return 0;
+		return NULL;
 
 	if (!(CRTC_READ(PV_V_CONTROL) & PV_VCONTROL_VIDEN))
-		return 0;
+		return NULL;
 
 	channel = vc4_hvs_get_fifo_from_output(vc4->hvs, vc4_crtc->data->hvs_output);
 	if (channel < 0)
-		return 0;
+		return NULL;
 
 	encoder_sel = VC4_GET_FIELD(CRTC_READ(PV_CONTROL), PV_CONTROL_CLK_SELECT);
 	if (WARN_ON(encoder_sel != 0))
-		return 0;
+		return NULL;
 
 	pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
 	encoder_type = pv_data->encoder_types[encoder_sel];
 	encoder = vc4_find_encoder_by_type(drm, encoder_type);
 	if (WARN_ON(!encoder))
+		return NULL;
+
+	*channelp = channel;
+	return encoder;
+}
+
+int vc4_crtc_disable_at_boot(struct drm_crtc *crtc)
+{
+	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
+	struct drm_encoder *encoder;
+	struct vc4_hdmi *vc4_hdmi;
+	int channel;
+	int ret;
+
+	/* DEVIATION (#114): taken over, see vc4_crtc_adopt_at_boot(). */
+	if (vc4_crtc->boot_running)
+		return 0;
+
+	encoder = vc4_crtc_running_output(crtc, &channel);
+	if (!encoder)
 		return 0;
 
 
@@ -612,6 +637,120 @@ int vc4_crtc_disable_at_boot(struct drm_crtc *crtc)
 	 */
 
 	return 0;
+}
+
+/*
+ * DEVIATION (nextbsd-kernel-extensions-graphics#114): take over an output the
+ * firmware left running instead of turning it off.
+ *
+ * Upstream disables every running pixelvalve at boot and lets the first
+ * modeset bring it back, which drops the HDMI signal for close to a second:
+ * the monitor shows "no signal" between the boot splash and the desktop. The
+ * firmware already scans out in the mode the display server asks for (the
+ * display's preferred mode), so when that is the case nothing needs to be
+ * reprogrammed. This is the readout half, like i915's fastboot: it runs from
+ * vc4_display_start() before anything is reset, records that the pixelvalve,
+ * its HVS channel and its encoder are running, and the steps that would turn
+ * them off (the HVS mux init, the HDMI block reset, vc4_crtc_disable_at_boot())
+ * leave them alone. The first enable then either finds the mode unchanged and
+ * skips the timing programming, or tears the output down first, as
+ * vc4_crtc_disable_at_boot() would have. See vc4_crtc_atomic_enable().
+ *
+ * Called with the display not yet started. compat.linuxkpi.vc4_kms.fastboot=0
+ * turns it off.
+ */
+static int fastboot = 1;
+module_param(fastboot, int, 0644);
+MODULE_PARM_DESC(fastboot,
+    "Take over an HDMI output the firmware left running, without a modeset (default on) (#114)");
+
+void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc)
+{
+	struct drm_device *drm = crtc->dev;
+	struct vc4_dev *vc4 = to_vc4_dev(drm);
+	struct vc4_hvs *hvs = vc4->hvs;
+	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
+	struct vc4_encoder *vc4_encoder;
+	struct drm_encoder *encoder;
+	bool chan_enabled;
+	int channel;
+
+	if (!fastboot || vc4->firmware_kms || vc4->gen < VC4_GEN_5)
+		return;
+
+	encoder = vc4_crtc_running_output(crtc, &channel);
+	if (!encoder)
+		return;
+
+	if (vc4->gen >= VC4_GEN_6_C)
+		chan_enabled = HVS_READ(SCALER6_DISPX_CTRL0(channel)) &
+		    SCALER6_DISPX_CTRL0_ENB;
+	else
+		chan_enabled = HVS_READ(SCALER_DISPCTRLX(channel)) &
+		    SCALER_DISPCTRLX_ENABLE;
+	if (!chan_enabled)
+		return;
+
+	vc4_encoder = to_vc4_encoder(encoder);
+	if (!vc4_encoder->boot_adopt || !vc4_encoder->boot_adopt(encoder))
+		return;
+
+	vc4_crtc->boot_running = true;
+	vc4_crtc->boot_channel = channel;
+	hvs->boot_outputs |= BIT(vc4_crtc->data->hvs_output);
+
+	drm_info(drm, "[CRTC:%d:%s] taking over the firmware's output on HVS channel %d: HORZA 0x%08x HORZB 0x%08x VERTA 0x%08x VERTB 0x%08x (#114)\n",
+	    crtc->base.id, crtc->name, channel, CRTC_READ(PV_HORZA),
+	    CRTC_READ(PV_HORZB), CRTC_READ(PV_VERTA), CRTC_READ(PV_VERTB));
+}
+
+/*
+ * DEVIATION (#114): whether the pixelvalve already runs the timings
+ * vc4_crtc_config_pv() would program for this state. The arithmetic is
+ * config_pv's for a progressive mode; an interlaced one is never taken over.
+ */
+static bool vc4_crtc_boot_timings_match(struct drm_crtc *crtc,
+					struct drm_encoder *encoder,
+					struct drm_crtc_state *state)
+{
+	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
+	struct vc4_encoder *vc4_encoder = to_vc4_encoder(encoder);
+	const struct vc4_pv_data *pv_data = vc4_crtc_to_vc4_pv_data(vc4_crtc);
+	struct drm_display_mode *mode = &state->adjusted_mode;
+	bool is_hdmi = vc4_encoder->type == VC4_ENCODER_TYPE_HDMI0 ||
+		       vc4_encoder->type == VC4_ENCODER_TYPE_HDMI1;
+	u32 pixel_rep = ((mode->flags & DRM_MODE_FLAG_DBLCLK) && !is_hdmi) ? 2 : 1;
+	u8 ppc = pv_data->pixels_per_clock;
+	u32 horza, horzb, verta, vertb;
+
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+		return false;
+
+	horza = VC4_SET_FIELD((mode->htotal - mode->hsync_end) * pixel_rep / ppc,
+			      PV_HORZA_HBP) |
+		VC4_SET_FIELD((mode->hsync_end - mode->hsync_start) * pixel_rep / ppc,
+			      PV_HORZA_HSYNC);
+	horzb = VC4_SET_FIELD((mode->hsync_start - mode->hdisplay) * pixel_rep / ppc,
+			      PV_HORZB_HFP) |
+		VC4_SET_FIELD(mode->hdisplay * pixel_rep / ppc,
+			      PV_HORZB_HACTIVE);
+	verta = VC4_SET_FIELD(mode->crtc_vtotal - mode->crtc_vsync_end,
+			      PV_VERTA_VBP) |
+		VC4_SET_FIELD(mode->crtc_vsync_end - mode->crtc_vsync_start,
+			      PV_VERTA_VSYNC);
+	vertb = VC4_SET_FIELD(mode->crtc_vsync_start - mode->crtc_vdisplay,
+			      PV_VERTB_VFP) |
+		VC4_SET_FIELD(mode->crtc_vdisplay, PV_VERTB_VACTIVE);
+
+	if (CRTC_READ(PV_HORZA) == horza && CRTC_READ(PV_HORZB) == horzb &&
+	    CRTC_READ(PV_VERTA) == verta && CRTC_READ(PV_VERTB) == vertb)
+		return true;
+
+	drm_info(crtc->dev, "[CRTC:%d:%s] mode " DRM_MODE_FMT " differs from the firmware's: HORZA 0x%08x HORZB 0x%08x VERTA 0x%08x VERTB 0x%08x, running 0x%08x 0x%08x 0x%08x 0x%08x (#114)\n",
+	    crtc->base.id, crtc->name, DRM_MODE_ARG(mode), horza, horzb,
+	    verta, vertb, CRTC_READ(PV_HORZA), CRTC_READ(PV_HORZB),
+	    CRTC_READ(PV_VERTA), CRTC_READ(PV_VERTB));
+	return false;
 }
 
 void vc4_crtc_send_vblank(struct drm_crtc *crtc)
@@ -642,6 +781,9 @@ static void vc4_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	require_hvs_enabled(dev);
 
+	/* DEVIATION (#114): a modeset after the take-over is a normal one. */
+	to_vc4_crtc(crtc)->boot_running = false;
+
 	/* Disable vblank irq handling before crtc is disabled. */
 	drm_crtc_vblank_off(crtc);
 
@@ -663,9 +805,11 @@ static void vc4_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state,
 									 crtc);
 	struct drm_device *dev = crtc->dev;
+	struct vc4_dev *vc4 = to_vc4_dev(dev);
 	struct vc4_crtc *vc4_crtc = to_vc4_crtc(crtc);
 	struct drm_encoder *encoder = vc4_get_crtc_encoder(crtc, new_state);
 	struct vc4_encoder *vc4_encoder = to_vc4_encoder(encoder);
+	bool adopt = false;
 	int idx;
 
 	drm_dbg(dev, "Enabling CRTC %s (%u) connected to Encoder %s (%u)",
@@ -676,6 +820,25 @@ static void vc4_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	require_hvs_enabled(dev);
 
+	/*
+	 * DEVIATION (nextbsd-kernel-extensions-graphics#114): the first
+	 * enable of an output taken over from the firmware (see
+	 * vc4_crtc_adopt_at_boot()). If the pixelvalve and the encoder already
+	 * run what this state asks for, keep them running and only switch the
+	 * HVS channel over to our display list: no clock, PHY or timing
+	 * programming, so HDMI never drops. Otherwise turn the output off
+	 * first, as vc4_crtc_disable_at_boot() would have done at start, and
+	 * do a normal modeset.
+	 */
+	if (vc4_crtc->boot_running) {
+		vc4_crtc->boot_running = false;
+		adopt = vc4_crtc_boot_timings_match(crtc, encoder, new_state) &&
+		    vc4_encoder->boot_matches(encoder, state);
+		if (!adopt)
+			vc4_crtc_disable(crtc, encoder, NULL,
+			    vc4_crtc->boot_channel);
+	}
+
 	/* Enable vblank irq handling before crtc is started otherwise
 	 * drm_crtc_get_vblank() fails in vc4_crtc_update_dlist().
 	 */
@@ -683,12 +846,30 @@ static void vc4_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	vc4_hvs_atomic_enable(crtc, state);
 
-	if (vc4_encoder->pre_crtc_configure)
+	if (adopt) {
+		struct vc4_crtc_state *vc4_state = to_vc4_crtc_state(new_state);
+
+		/*
+		 * DEVIATION (#114): the muxing commit has pointed the
+		 * pixelvalve at the channel just assigned; a different one the
+		 * firmware used would keep fetching for nobody.
+		 */
+		if (vc4_crtc->boot_channel != vc4_state->assigned_channel)
+			vc4_hvs_stop_channel(vc4->hvs, vc4_crtc->boot_channel);
+
+		drm_info(dev, "[CRTC:%d:%s] took over the firmware's mode " DRM_MODE_FMT " without a modeset (#114)\n",
+		    crtc->base.id, crtc->name,
+		    DRM_MODE_ARG(&new_state->adjusted_mode));
+	}
+
+	if (!adopt && vc4_encoder->pre_crtc_configure)
 		vc4_encoder->pre_crtc_configure(encoder, state);
 
-	vc4_crtc_config_pv(crtc, encoder, state);
+	if (!adopt) {
+		vc4_crtc_config_pv(crtc, encoder, state);
 
-	CRTC_WRITE(PV_CONTROL, CRTC_READ(PV_CONTROL) | PV_CONTROL_EN);
+		CRTC_WRITE(PV_CONTROL, CRTC_READ(PV_CONTROL) | PV_CONTROL_EN);
+	}
 
 	if (vc4_encoder->pre_crtc_enable)
 		vc4_encoder->pre_crtc_enable(encoder, state);
@@ -696,8 +877,9 @@ static void vc4_crtc_atomic_enable(struct drm_crtc *crtc,
 	/* When feeding the transposer block the pixelvalve is unneeded and
 	 * should not be enabled.
 	 */
-	CRTC_WRITE(PV_V_CONTROL,
-		   CRTC_READ(PV_V_CONTROL) | PV_VCONTROL_VIDEN);
+	if (!adopt)
+		CRTC_WRITE(PV_V_CONTROL,
+			   CRTC_READ(PV_V_CONTROL) | PV_VCONTROL_VIDEN);
 
 
 	if (vc4_encoder->post_crtc_enable)

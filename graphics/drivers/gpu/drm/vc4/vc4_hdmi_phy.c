@@ -403,6 +403,37 @@ static void vc5_hdmi_reset_phy(struct vc4_hdmi *vc4_hdmi)
 	HDMI_WRITE(HDMI_TX_PHY_POWERDOWN_CTL, BIT(10));
 }
 
+/*
+ * DEVIATION (nextbsd-kernel-extensions-graphics#114): read back the TMDS
+ * character rate the PHY is running at, for taking over an output the
+ * firmware left running. The rate manager offset holds the VCO frequency in
+ * the 9.22 format phy_get_rm_offset() writes, and the TMDS rate is the VCO
+ * divided by ten times the VCO divider, as in phy_get_vco_freq(). Decoding
+ * the registers rather than recomputing what phy_init would write keeps this
+ * independent of how the firmware chose its divider.
+ */
+static unsigned long long
+phy_rate_from_rm_offset(u32 rm_offset, unsigned int vco_div)
+{
+	unsigned long long vco_freq;
+
+	if (vco_div == 0)
+		return 0;
+
+	vco_freq = (unsigned long long)VC4_GET_FIELD(rm_offset,
+	    VC4_HDMI_RM_OFFSET_OFFSET) * OSCILLATOR_FREQUENCY;
+	vco_freq >>= 21;
+
+	return div_u64(vco_freq, vco_div * 10);
+}
+
+unsigned long long vc5_hdmi_phy_get_rate(struct vc4_hdmi *vc4_hdmi)
+{
+	return phy_rate_from_rm_offset(HDMI_READ(HDMI_RM_OFFSET),
+	    VC4_GET_FIELD(HDMI_READ(HDMI_TX_PHY_CLK_DIV),
+	    VC4_HDMI_TX_PHY_CLK_DIV_VCO));
+}
+
 void vc5_hdmi_phy_init(struct vc4_hdmi *vc4_hdmi,
 		       struct drm_connector_state *conn_state)
 {
@@ -949,6 +980,13 @@ static void vc6_hdmi_reset_phy(struct vc4_hdmi *vc4_hdmi)
 	HDMI_WRITE(HDMI_TX_PHY_RESET_CTL, 0);
 	HDMI_WRITE(HDMI_TX_PHY_POWERUP_CTL, 0);
 	HDMI_WRITE(HDMI_TX_PHY_PLL_POST_KDIV, VC6_HDMI_TX_PHY_PLL_POST_KDIV_BYPASS_EN);
+}
+
+unsigned long long vc6_hdmi_phy_get_rate(struct vc4_hdmi *vc4_hdmi)
+{
+	return phy_rate_from_rm_offset(HDMI_READ(HDMI_RM_OFFSET),
+	    VC4_GET_FIELD(HDMI_READ(HDMI_TX_PHY_PLL_VCOCLK_DIV),
+	    VC6_HDMI_TX_PHY_PLL_VCOCLK_DIV_VCODIV));
 }
 
 void vc6_hdmi_phy_init(struct vc4_hdmi *vc4_hdmi,

@@ -1683,25 +1683,38 @@ static int vc4_hvs_hw_init(struct vc4_hvs *hvs)
 	dispctrl |= SCALER_DISPCTRL_ENABLE;
 	HVS_WRITE(SCALER_DISPCTRL, dispctrl);
 
-	reg = HVS_READ(SCALER_DISPECTRL);
-	reg &= ~SCALER_DISPECTRL_DSP2_MUX_MASK;
-	HVS_WRITE(SCALER_DISPECTRL,
-		  reg | VC4_SET_FIELD(0, SCALER_DISPECTRL_DSP2_MUX));
+	/*
+	 * DEVIATION (nextbsd-kernel-extensions-graphics#114): leave the mux of
+	 * an output taken over from the firmware alone. Disconnecting it would
+	 * starve the running pixelvalve until the first commit.
+	 */
+	if (!(hvs->boot_outputs & BIT(2))) {
+		reg = HVS_READ(SCALER_DISPECTRL);
+		reg &= ~SCALER_DISPECTRL_DSP2_MUX_MASK;
+		HVS_WRITE(SCALER_DISPECTRL,
+			  reg | VC4_SET_FIELD(0, SCALER_DISPECTRL_DSP2_MUX));
+	}
 
-	reg = HVS_READ(SCALER_DISPCTRL);
-	reg &= ~SCALER_DISPCTRL_DSP3_MUX_MASK;
-	HVS_WRITE(SCALER_DISPCTRL,
-		  reg | VC4_SET_FIELD(3, SCALER_DISPCTRL_DSP3_MUX));
+	if (!(hvs->boot_outputs & BIT(3))) {
+		reg = HVS_READ(SCALER_DISPCTRL);
+		reg &= ~SCALER_DISPCTRL_DSP3_MUX_MASK;
+		HVS_WRITE(SCALER_DISPCTRL,
+			  reg | VC4_SET_FIELD(3, SCALER_DISPCTRL_DSP3_MUX));
+	}
 
-	reg = HVS_READ(SCALER_DISPEOLN);
-	reg &= ~SCALER_DISPEOLN_DSP4_MUX_MASK;
-	HVS_WRITE(SCALER_DISPEOLN,
-		  reg | VC4_SET_FIELD(3, SCALER_DISPEOLN_DSP4_MUX));
+	if (!(hvs->boot_outputs & BIT(4))) {
+		reg = HVS_READ(SCALER_DISPEOLN);
+		reg &= ~SCALER_DISPEOLN_DSP4_MUX_MASK;
+		HVS_WRITE(SCALER_DISPEOLN,
+			  reg | VC4_SET_FIELD(3, SCALER_DISPEOLN_DSP4_MUX));
+	}
 
-	reg = HVS_READ(SCALER_DISPDITHER);
-	reg &= ~SCALER_DISPDITHER_DSP5_MUX_MASK;
-	HVS_WRITE(SCALER_DISPDITHER,
-		  reg | VC4_SET_FIELD(3, SCALER_DISPDITHER_DSP5_MUX));
+	if (!(hvs->boot_outputs & BIT(5))) {
+		reg = HVS_READ(SCALER_DISPDITHER);
+		reg &= ~SCALER_DISPDITHER_DSP5_MUX_MASK;
+		HVS_WRITE(SCALER_DISPDITHER,
+			  reg | VC4_SET_FIELD(3, SCALER_DISPDITHER_DSP5_MUX));
+	}
 
 	dispctrl = HVS_READ(SCALER_DISPCTRL);
 	dispctrl |= SCALER_DISPCTRL_DISPEIRQ(0) |

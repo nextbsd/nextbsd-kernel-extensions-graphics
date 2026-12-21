@@ -1915,6 +1915,79 @@ out:
 	mutex_unlock(&vc4_hdmi->mutex);
 }
 
+/*
+ * DEVIATION (nextbsd-kernel-extensions-graphics#114): the HDMI half of taking
+ * over an output the firmware left running; see vc4_crtc_adopt_at_boot().
+ * Runs before vc4_hdmi_display_start(), whose block reset it suppresses. The
+ * firmware is driving the output, so the HSM clock runs and the registers
+ * can be read.
+ */
+static bool vc4_hdmi_encoder_boot_adopt(struct drm_encoder *encoder)
+{
+	struct vc4_hdmi *vc4_hdmi = encoder_to_vc4_hdmi(encoder);
+	struct drm_device *drm = vc4_hdmi->connector.dev;
+	unsigned long long rate;
+	u32 vid_ctl;
+
+	if (!vc4_hdmi->variant->phy_get_rate)
+		return false;
+
+	vid_ctl = HDMI_READ(HDMI_VID_CTL);
+	if (!(vid_ctl & VC4_HD_VID_CTL_ENABLE))
+		return false;
+
+	rate = vc4_hdmi->variant->phy_get_rate(vc4_hdmi);
+	if (rate == 0)
+		return false;
+
+	vc4_hdmi->boot_running = true;
+	drm_info(drm, "[ENCODER:%d:%s] firmware output running: VID_CTL 0x%08x, TMDS %llu Hz, HSM clock %lu Hz (#114)\n",
+	    encoder->base.id, encoder->name, vid_ctl, rate,
+	    clk_get_rate(vc4_hdmi->hsm_clock));
+	return true;
+}
+
+/*
+ * DEVIATION (#114): whether the encoder already sends what this state asks
+ * for, so that pre_crtc_configure (clocks, PHY, timings) can be skipped: the
+ * same TMDS character rate (to 0.05%, closer than 59.94 Hz is to 60 Hz), RGB
+ * output, and the same sync polarities, which post_crtc_enable rewrites.
+ */
+static bool vc4_hdmi_encoder_boot_matches(struct drm_encoder *encoder,
+					  struct drm_atomic_state *state)
+{
+	struct vc4_hdmi *vc4_hdmi = encoder_to_vc4_hdmi(encoder);
+	struct drm_connector *connector = &vc4_hdmi->connector;
+	struct drm_device *drm = connector->dev;
+	struct drm_connector_state *conn_state =
+		drm_atomic_get_new_connector_state(state, connector);
+	const struct drm_display_mode *mode = &vc4_hdmi->saved_adjusted_mode;
+	unsigned long long tmds_char_rate = conn_state->hdmi.tmds_char_rate;
+	unsigned long long rate;
+	u32 vid_ctl, sync_low;
+
+	mutex_lock(&vc4_hdmi->mutex);
+	rate = vc4_hdmi->variant->phy_get_rate(vc4_hdmi);
+	vid_ctl = HDMI_READ(HDMI_VID_CTL);
+	sync_low = ((mode->flags & DRM_MODE_FLAG_PVSYNC) ? 0 :
+		    VC4_HD_VID_CTL_VSYNC_LOW) |
+		   ((mode->flags & DRM_MODE_FLAG_PHSYNC) ? 0 :
+		    VC4_HD_VID_CTL_HSYNC_LOW);
+	mutex_unlock(&vc4_hdmi->mutex);
+
+	if (conn_state->hdmi.output_format == HDMI_COLORSPACE_RGB &&
+	    (rate > tmds_char_rate ? rate - tmds_char_rate :
+	     tmds_char_rate - rate) * 2000 <= tmds_char_rate &&
+	    (vid_ctl & (VC4_HD_VID_CTL_VSYNC_LOW | VC4_HD_VID_CTL_HSYNC_LOW)) ==
+	    sync_low)
+		return true;
+
+	drm_info(drm, "[ENCODER:%d:%s] needs a modeset: TMDS %llu Hz, running %llu Hz, format %d, VID_CTL 0x%08x (#114)\n",
+	    encoder->base.id, encoder->name, tmds_char_rate, rate,
+	    conn_state->hdmi.output_format, vid_ctl);
+	return false;
+}
+
 static void vc4_hdmi_encoder_atomic_mode_set(struct drm_encoder *encoder,
 					     struct drm_crtc_state *crtc_state,
 					     struct drm_connector_state *conn_state)
@@ -3828,7 +3901,12 @@ static int vc4_hdmi_runtime_resume(struct device *dev)
 	if (ret)
 		goto err_disable_clk;
 
-	if (vc4_hdmi->variant->reset)
+	/*
+	 * DEVIATION (nextbsd-kernel-extensions-graphics#114): the reset turns
+	 * off an output the firmware left running, which is being taken over
+	 * instead. See vc4_hdmi_encoder_boot_adopt().
+	 */
+	if (vc4_hdmi->variant->reset && !vc4_hdmi->boot_running)
 		vc4_hdmi->variant->reset(vc4_hdmi);
 
 #ifdef CONFIG_DRM_VC4_HDMI_CEC
@@ -3895,6 +3973,8 @@ static int vc4_hdmi_bind(struct device *dev, struct device *master, void *data)
 	vc4_hdmi->encoder.post_crtc_enable = vc4_hdmi_encoder_post_crtc_enable;
 	vc4_hdmi->encoder.post_crtc_disable = vc4_hdmi_encoder_post_crtc_disable;
 	vc4_hdmi->encoder.post_crtc_powerdown = vc4_hdmi_encoder_post_crtc_powerdown;
+	vc4_hdmi->encoder.boot_adopt = vc4_hdmi_encoder_boot_adopt;
+	vc4_hdmi->encoder.boot_matches = vc4_hdmi_encoder_boot_matches;
 	vc4_hdmi->pdev = pdev;
 	vc4_hdmi->variant = variant;
 
@@ -4138,6 +4218,7 @@ static const struct vc4_hdmi_variant bcm2711_hdmi0_variant = {
 	.reset			= vc5_hdmi_reset,
 	.set_timings		= vc5_hdmi_set_timings,
 	.phy_init		= vc5_hdmi_phy_init,
+	.phy_get_rate		= vc5_hdmi_phy_get_rate,
 	.phy_disable		= vc5_hdmi_phy_disable,
 	.phy_rng_enable		= vc5_hdmi_phy_rng_enable,
 	.phy_rng_disable	= vc5_hdmi_phy_rng_disable,
@@ -4168,6 +4249,7 @@ static const struct vc4_hdmi_variant bcm2711_hdmi1_variant = {
 	.reset			= vc5_hdmi_reset,
 	.set_timings		= vc5_hdmi_set_timings,
 	.phy_init		= vc5_hdmi_phy_init,
+	.phy_get_rate		= vc5_hdmi_phy_get_rate,
 	.phy_disable		= vc5_hdmi_phy_disable,
 	.phy_rng_enable		= vc5_hdmi_phy_rng_enable,
 	.phy_rng_disable	= vc5_hdmi_phy_rng_disable,
@@ -4198,6 +4280,7 @@ static const struct vc4_hdmi_variant bcm2712_hdmi0_variant = {
 	.reset			= vc5_hdmi_reset,
 	.set_timings		= vc5_hdmi_set_timings,
 	.phy_init		= vc6_hdmi_phy_init,
+	.phy_get_rate		= vc6_hdmi_phy_get_rate,
 	.phy_disable		= vc6_hdmi_phy_disable,
 	.channel_map		= vc5_hdmi_channel_map,
 	.supports_hdr		= true,
@@ -4226,6 +4309,7 @@ static const struct vc4_hdmi_variant bcm2712_hdmi1_variant = {
 	.reset			= vc5_hdmi_reset,
 	.set_timings		= vc5_hdmi_set_timings,
 	.phy_init		= vc6_hdmi_phy_init,
+	.phy_get_rate		= vc6_hdmi_phy_get_rate,
 	.phy_disable		= vc6_hdmi_phy_disable,
 	.channel_map		= vc5_hdmi_channel_map,
 	.supports_hdr		= true,

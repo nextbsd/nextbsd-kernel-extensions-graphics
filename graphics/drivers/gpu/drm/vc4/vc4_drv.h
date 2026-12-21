@@ -392,6 +392,13 @@ struct vc4_hvs {
 
 	bool bg_fill[HVS_NUM_CHANNELS];
 
+	/*
+	 * HVS outputs (vc4_crtc_data.hvs_output) the firmware left running
+	 * and the driver is taking over; vc4_hvs_hw_init() keeps their muxes
+	 * (nextbsd-kernel-extensions-graphics#114).
+	 */
+	u32 boot_outputs;
+
 	unsigned long max_core_rate;
 
 	/* Memory manager for CRTCs to allocate space in the display
@@ -564,6 +571,18 @@ struct vc4_encoder {
 	void (*post_crtc_disable)(struct drm_encoder *encoder, struct drm_atomic_state *state);
 	void (*post_crtc_powerdown)(struct drm_encoder *encoder, struct drm_atomic_state *state);
 	void (*vblank)(struct drm_encoder *encoder);
+
+	/*
+	 * Taking over an output the firmware left running, without a modeset
+	 * (nextbsd-kernel-extensions-graphics#114). boot_adopt is called when
+	 * the display is started, before anything is reset, and returns true
+	 * if the encoder is running and will be taken over. boot_matches is
+	 * called from the first enable and returns true if the new state
+	 * needs nothing the encoder is not already doing.
+	 */
+	bool (*boot_adopt)(struct drm_encoder *encoder);
+	bool (*boot_matches)(struct drm_encoder *encoder,
+			     struct drm_atomic_state *state);
 };
 
 #define to_vc4_encoder(_encoder)				\
@@ -678,6 +697,15 @@ struct vc4_crtc {
 	 * access to that value.
 	 */
 	unsigned int current_hvs_channel;
+
+	/**
+	 * @boot_running: The firmware left this pixelvalve running and the
+	 * driver is taking it over (nextbsd-kernel-extensions-graphics#114).
+	 * Cleared by the first enable or disable. @boot_channel is the HVS
+	 * channel the firmware fed it from.
+	 */
+	bool boot_running;
+	unsigned int boot_channel;
 };
 
 #define to_vc4_crtc(_crtc)					\
@@ -1025,6 +1053,7 @@ int vc4_bo_debugfs_init(struct drm_minor *minor);
 /* vc4_crtc.c */
 extern struct platform_driver vc4_crtc_driver;
 int vc4_crtc_disable_at_boot(struct drm_crtc *crtc);
+void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc);
 int __vc4_crtc_init(struct drm_device *drm, struct platform_device *pdev,
 		    struct vc4_crtc *vc4_crtc, const struct vc4_crtc_data *data,
 		    struct drm_plane *primary_plane,

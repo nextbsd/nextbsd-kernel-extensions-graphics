@@ -83,6 +83,12 @@ struct vc4_hdmi_variant {
 	void (*phy_init)(struct vc4_hdmi *vc4_hdmi,
 			 struct drm_connector_state *conn_state);
 
+	/*
+	 * Callback to read back the TMDS character rate the PHY runs at, in
+	 * Hz, or 0 if it cannot tell (nextbsd-kernel-extensions-graphics#114)
+	 */
+	unsigned long long (*phy_get_rate)(struct vc4_hdmi *vc4_hdmi);
+
 	/* Callback to disable the PHY */
 	void (*phy_disable)(struct vc4_hdmi *vc4_hdmi);
 
@@ -210,6 +216,14 @@ struct vc4_hdmi {
 	bool packet_ram_enabled;
 
 	/**
+	 * @boot_running: The firmware left this output running and the
+	 * driver is taking it over, so starting the display must not reset
+	 * the block. Set by vc4_hdmi_encoder_boot_adopt()
+	 * (nextbsd-kernel-extensions-graphics#114).
+	 */
+	bool boot_running;
+
+	/**
 	 * @scdc_enabled: Is the HDMI controller currently running with
 	 * the scrambler on? Protected by @mutex.
 	 */
@@ -273,11 +287,13 @@ void vc4_hdmi_phy_rng_disable(struct vc4_hdmi *vc4_hdmi);
 void vc5_hdmi_phy_init(struct vc4_hdmi *vc4_hdmi,
 		       struct drm_connector_state *conn_state);
 void vc5_hdmi_phy_disable(struct vc4_hdmi *vc4_hdmi);
+unsigned long long vc5_hdmi_phy_get_rate(struct vc4_hdmi *vc4_hdmi);
 void vc5_hdmi_phy_rng_enable(struct vc4_hdmi *vc4_hdmi);
 void vc5_hdmi_phy_rng_disable(struct vc4_hdmi *vc4_hdmi);
 
 void vc6_hdmi_phy_init(struct vc4_hdmi *vc4_hdmi,
 		       struct drm_connector_state *conn_state);
 void vc6_hdmi_phy_disable(struct vc4_hdmi *vc4_hdmi);
+unsigned long long vc6_hdmi_phy_get_rate(struct vc4_hdmi *vc4_hdmi);
 
 #endif /* _VC4_HDMI_H_ */

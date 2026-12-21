@@ -1093,6 +1093,8 @@ static void vc4_hdmi_encoder_post_crtc_disable(struct drm_encoder *encoder,
 
 	mutex_lock(&vc4_hdmi->mutex);
 
+	/* DEVIATION (#114): the output is no longer the firmware's. */
+	vc4_hdmi->boot_running = false;
 	vc4_hdmi->packet_ram_enabled = false;
 
 	if (!drm_dev_enter(drm, &idx))
@@ -1813,6 +1815,16 @@ static void vc4_hdmi_encoder_pre_crtc_enable(struct drm_encoder *encoder,
 
 	mutex_lock(&vc4_hdmi->mutex);
 
+	/*
+	 * DEVIATION (nextbsd-kernel-extensions-graphics#114): leave the
+	 * colorspace converter and the FIFO of an output taken over from the
+	 * firmware as they are. Rewriting HDMI_FIFO_CTL under the running
+	 * stream stalled it (measured on the Pi 4: the HVS channel stopped at
+	 * the same line, so no frame and no page flip completed).
+	 */
+	if (vc4_hdmi->boot_running)
+		goto out;
+
 	if (!drm_dev_enter(drm, &idx))
 		goto out;
 
@@ -1847,6 +1859,30 @@ static void vc4_hdmi_encoder_post_crtc_enable(struct drm_encoder *encoder,
 
 	if (!drm_dev_enter(drm, &idx))
 		goto out;
+
+	/*
+	 * DEVIATION (#114): an output taken over from the firmware already
+	 * runs; its video path, scheduler mode and FIFO are left alone (see
+	 * vc4_hdmi_encoder_pre_crtc_enable()), and only the packet RAM and
+	 * infoframes are taken into the driver's hands.
+	 */
+	if (vc4_hdmi->boot_running) {
+		vc4_hdmi->boot_running = false;
+		if (display->is_hdmi &&
+		    (HDMI_READ(HDMI_SCHEDULER_CONTROL) &
+		     VC4_HDMI_SCHEDULER_CONTROL_HDMI_ACTIVE)) {
+			spin_lock_irqsave(&vc4_hdmi->hw_lock, flags);
+			HDMI_WRITE(HDMI_RAM_PACKET_CONFIG,
+				   VC4_HDMI_RAM_PACKET_ENABLE);
+			spin_unlock_irqrestore(&vc4_hdmi->hw_lock, flags);
+			vc4_hdmi->packet_ram_enabled = true;
+
+			drm_atomic_helper_connector_hdmi_update_infoframes(connector,
+									   state);
+		}
+		drm_dev_exit(idx);
+		goto out;
+	}
 
 	spin_lock_irqsave(&vc4_hdmi->hw_lock, flags);
 

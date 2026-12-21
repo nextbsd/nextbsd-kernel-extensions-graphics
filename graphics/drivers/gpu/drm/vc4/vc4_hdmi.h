@@ -218,8 +218,9 @@ struct vc4_hdmi {
 	/**
 	 * @boot_running: The firmware left this output running and the
 	 * driver is taking it over, so starting the display must not reset
-	 * the block. Set by vc4_hdmi_encoder_boot_adopt()
-	 * (nextbsd-kernel-extensions-graphics#114).
+	 * the block, and the first enable must not reprogram the running
+	 * video path. Set by vc4_hdmi_encoder_boot_adopt(), cleared by the
+	 * first enable or disable (nextbsd-kernel-extensions-graphics#114).
 	 */
 	bool boot_running;
 

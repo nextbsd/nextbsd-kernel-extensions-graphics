@@ -1758,7 +1758,9 @@ static int vc4_plane_mode_set(struct drm_plane *plane,
 	for (i = 0; i < num_planes; i++) {
 		struct drm_gem_dma_object *bo = drm_fb_dma_get_gem_obj(fb, i);
 
-		vc4_dlist_write(vc4_state, bo->dma_addr + fb->offsets[i] + offsets[i]);
+		vc4_dlist_write(vc4_state,
+				vc4_hvs_bus_addr(vc4->gen, bo->dma_addr) +
+				fb->offsets[i] + offsets[i]);
 	}
 
 	/* Pointer Context Word 0/1/2: Written by the HVS */
@@ -2457,7 +2459,8 @@ void vc4_plane_async_set_fb(struct drm_plane *plane, struct drm_framebuffer *fb)
 	struct vc4_plane_state *vc4_state = to_vc4_plane_state(state);
 	struct drm_gem_dma_object *bo = drm_fb_dma_get_gem_obj(fb, 0);
 	struct vc4_dev *vc4 = to_vc4_dev(plane->dev);
-	dma_addr_t dma_addr = bo->dma_addr + fb->offsets[0];
+	dma_addr_t dma_addr = vc4_hvs_bus_addr(vc4->gen, bo->dma_addr) +
+			      fb->offsets[0];
 	unsigned int rotation;
 	int idx;
 

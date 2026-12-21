@@ -557,6 +557,10 @@ static int vc4_drm_bind(struct device *dev)
 
 	if (gen >= VC4_GEN_6_C)
 		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
+	else if (gen == VC4_GEN_5)
+		/* Scanout buffers must be inside the HVS's 1 GB window. */
+		dma_set_mask_and_coherent(dev,
+					  DMA_BIT_MASK(VC4_GEN5_HVS_DMA_BITS));
 	else
 		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 

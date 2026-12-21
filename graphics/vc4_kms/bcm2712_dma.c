@@ -28,6 +28,7 @@
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/rman.h>
+#include <sys/sysctl.h>
 
 #include <machine/bus.h>
 
@@ -109,23 +110,105 @@ struct bcm2712_dma_chan {
 	bus_addr_t		cb_paddr;
 };
 
+/* One "dma-ranges" entry of the controller's bus: DMA address -> CPU address. */
+struct dma40_range {
+	uint64_t		child;
+	uint64_t		parent;
+	uint64_t		size;
+};
+
+#define	DMA40_MAXRANGES		4
+
 struct bcm2712_dma_softc {
 	device_t		dev;
+	/* Peripheral addresses as the DMA engine sees them; none on BCM2712. */
+	struct dma40_range	ranges[DMA40_MAXRANGES];
+	int			nranges;
 	struct mtx		mtx;
 	struct resource		*mem_res;
 	int			nchan;
 	struct bcm2712_dma_chan	chan[DMA_MAXCHAN];
 };
 
+/*
+ * ocd_data is the mask of the 40-bit channels. BCM2712 has channels 6 to 11;
+ * BCM2711 has 11 to 14, in the second DMA node (dma@7e007b00) whose legacy
+ * sibling bcm2835_dma(4) already owns. HDMI audio takes the 40-bit channels
+ * on both, with the same register layout.
+ */
 static struct ofw_compat_data compat_data[] = {
-	{ "brcm,bcm2712-dma",	1 },
+	{ "brcm,bcm2712-dma",	0x0fc0 },
+	{ "brcm,bcm2711-dma",	0x7800 },
 	{ NULL,			0 }
 };
 
-/* On BCM2712 channels 6 to 11 are the 40-bit ones. */
-#define	BCM2712_DMA40_MASK	0x0fc0u
-
 static driver_t bcm2712_dma_driver;
+
+/*
+ * Safe mode for bisecting memory corruption on a new board: with 0 no stream
+ * ever starts the engine, so HDMI audio is silent but nothing is written.
+ */
+static int bcm2712_dma_enable = 1;
+SYSCTL_DECL(_hw_vc4_kms);
+SYSCTL_INT(_hw_vc4_kms, OID_AUTO, hdmi_audio_dma, CTLFLAG_RWTUN,
+    &bcm2712_dma_enable, 0, "Let HDMI audio start its DMA engine");
+
+/*
+ * Read the "dma-ranges" of the bus the controller sits on. On BCM2711 the 40-bit
+ * engines live under /scb, which sees the low peripherals (CPU 0xfc000000)
+ * at 0x47c000000, not at the CPU address that a register resource gives. RAM
+ * is an identity entry, so only a peripheral address needs the translation.
+ */
+static int
+bcm2712_dma_read_ranges(struct bcm2712_dma_softc *sc, phandle_t node)
+{
+	phandle_t bus, root;
+	pcell_t cells[DMA40_MAXRANGES * 6];
+	pcell_t ac, pac, sz;
+	ssize_t len;
+	int i, n;
+
+	bus = OF_parent(node);
+	root = OF_parent(bus);
+	if (bus == 0 || root == 0 ||
+	    OF_getencprop(bus, "#address-cells", &ac, sizeof(ac)) != sizeof(ac) ||
+	    OF_getencprop(bus, "#size-cells", &sz, sizeof(sz)) != sizeof(sz) ||
+	    OF_getencprop(root, "#address-cells", &pac, sizeof(pac)) !=
+	    sizeof(pac) || ac != 2 || pac != 2 || sz != 2) {
+		return (ENXIO);
+	}
+	len = OF_getencprop(bus, "dma-ranges", cells, sizeof(cells));
+	if (len <= 0 || len % (6 * sizeof(pcell_t)) != 0) {
+		return (ENXIO);
+	}
+	n = len / (6 * sizeof(pcell_t));
+	for (i = 0; i < n; i++) {
+		sc->ranges[i].child = ((uint64_t)cells[6 * i] << 32) |
+		    cells[6 * i + 1];
+		sc->ranges[i].parent = ((uint64_t)cells[6 * i + 2] << 32) |
+		    cells[6 * i + 3];
+		sc->ranges[i].size = ((uint64_t)cells[6 * i + 4] << 32) |
+		    cells[6 * i + 5];
+	}
+	sc->nranges = n;
+	return (0);
+}
+
+/* CPU physical address to what the DMA engine must be programmed with. */
+static uint64_t
+bcm2712_dma_to_bus(struct bcm2712_dma_softc *sc, uint64_t cpu)
+{
+	int i;
+
+	for (i = 0; i < sc->nranges; i++) {
+		if (cpu >= sc->ranges[i].parent &&
+		    cpu - sc->ranges[i].parent < sc->ranges[i].size) {
+			return (sc->ranges[i].child +
+			    (cpu - sc->ranges[i].parent));
+		}
+	}
+	return (cpu);
+}
 
 static inline uint32_t
 chan_read(struct bcm2712_dma_chan *ch, bus_size_t reg)
@@ -182,7 +265,7 @@ bcm2712_dma_probe(device_t dev)
 	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0) {
 		return (ENXIO);
 	}
-	device_set_desc(dev, "BCM2712 DMA controller (40-bit channels)");
+	device_set_desc(dev, "BCM2711/BCM2712 DMA controller (40-bit channels)");
 	return (BUS_PROBE_DEFAULT);
 }
 
@@ -303,7 +386,18 @@ bcm2712_dma_attach(device_t dev)
 	first = (rman_get_start(sc->mem_res) / DMA_CHAN_SIZE) & 0xf;
 	sc->nchan = MIN(rman_get_size(sc->mem_res) / DMA_CHAN_SIZE,
 	    DMA_MAXCHAN);
-	mask &= BCM2712_DMA40_MASK;
+	mask &= ofw_bus_search_compatible(dev, compat_data)->ocd_data;
+	/*
+	 * BCM2711 only: the register addresses the engine is given are not the
+	 * CPU's. A CPU address there reaches nothing, or aliases into RAM.
+	 */
+	if (ofw_bus_is_compatible(dev, "brcm,bcm2711-dma")) {
+		error = bcm2712_dma_read_ranges(sc, node);
+		if (error != 0) {
+			device_printf(dev, "no usable dma-ranges\n");
+			goto fail;
+		}
+	}
 	if ((mask & (((1u << sc->nchan) - 1) << first)) == 0) {
 		/* Only legacy channels here; leave them to whoever owns them. */
 		error = ENXIO;
@@ -381,6 +475,7 @@ bcm2712_dma_start_cyclic(struct bcm2712_dma_chan *ch, bus_addr_t buf,
 {
 	struct dma40_cb *cb;
 	bus_addr_t src;
+	uint64_t dst;
 	uint32_t burst, srci, ti;
 	int i;
 
@@ -389,6 +484,10 @@ bcm2712_dma_start_cyclic(struct bcm2712_dma_chan *ch, bus_addr_t buf,
 		return (EINVAL);
 	}
 
+	if (bcm2712_dma_enable == 0) {
+		return (ENODEV);
+	}
+	dst = bcm2712_dma_to_bus(ch->sc, dev_addr);
 	burst = (ch->spec & SPEC_BURST) != 0 ? DMA40_XI_BURST_LEN(3) : 0;
 	ti = DMA40_TI_INTEN | DMA40_TI_D_DREQ |
 	    DMA40_TI_PER_MAP(SPEC_DREQ(ch->spec));
@@ -406,8 +505,8 @@ bcm2712_dma_start_cyclic(struct bcm2712_dma_chan *ch, bus_addr_t buf,
 		cb->ti = ti;
 		cb->src = (uint32_t)src;
 		cb->srci = DMA40_XI_ADDR_HI(src) | srci;
-		cb->dst = (uint32_t)dev_addr;
-		cb->dsti = DMA40_XI_ADDR_HI(dev_addr) | burst;
+		cb->dst = (uint32_t)dst;
+		cb->dsti = DMA40_XI_ADDR_HI(dst) | burst;
 		cb->len = (uint32_t)period;
 		cb->next_cb = (uint32_t)((ch->cb_paddr +
 		    ((i + 1) % nperiods) * sizeof(*cb)) / DMA40_CB_ALIGN);

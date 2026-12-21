@@ -88,6 +88,22 @@ enum vc4_gen {
 	VC4_GEN_6_D,
 };
 
+/*
+ * DEVIATION (BCM2711): the HVS reads RAM through the VideoCore bus, where the
+ * first 1 GB of ARM memory sits at 0xc0000000 (soc dma-ranges in the BCM2711
+ * device tree) and nothing above it is reachable. Linux gets that from the
+ * DMA API; this port's of_dma_configure() does nothing, so the offset is added
+ * where a buffer address goes into the display list. BCM2712 sees the CPU's
+ * physical addresses.
+ */
+#define VC4_GEN5_HVS_BUS_BASE	0xc0000000UL
+#define VC4_GEN5_HVS_DMA_BITS	30
+
+static inline dma_addr_t vc4_hvs_bus_addr(enum vc4_gen gen, dma_addr_t addr)
+{
+	return gen == VC4_GEN_5 ? addr + VC4_GEN5_HVS_BUS_BASE : addr;
+}
+
 struct vc4_dev {
 	struct drm_device base;
 	struct device *dev;

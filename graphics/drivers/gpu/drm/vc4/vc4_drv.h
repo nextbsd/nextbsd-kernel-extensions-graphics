@@ -399,6 +399,12 @@ struct vc4_hvs {
 	 */
 	u32 boot_outputs;
 
+	/*
+	 * HVS channels those outputs run from. The firmware's COB layout and
+	 * their error interrupts are left alone while they run (#114).
+	 */
+	u32 boot_channels;
+
 	unsigned long max_core_rate;
 
 	/* Memory manager for CRTCs to allocate space in the display

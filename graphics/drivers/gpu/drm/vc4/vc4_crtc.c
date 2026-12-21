@@ -698,6 +698,7 @@ void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc)
 	vc4_crtc->boot_running = true;
 	vc4_crtc->boot_channel = channel;
 	hvs->boot_outputs |= BIT(vc4_crtc->data->hvs_output);
+	hvs->boot_channels |= BIT(channel);
 
 	drm_info(drm, "[CRTC:%d:%s] taking over the firmware's output on HVS channel %d: HORZA 0x%08x HORZB 0x%08x VERTA 0x%08x VERTB 0x%08x (#114)\n",
 	    crtc->base.id, crtc->name, channel, CRTC_READ(PV_HORZA),

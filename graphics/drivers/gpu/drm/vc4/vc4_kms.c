@@ -1111,10 +1111,41 @@ vc4_core_clock_atomic_check(struct drm_atomic_state *state)
 }
 
 
+/*
+ * DEVIATION (#114): a client without DRM_CLIENT_CAP_ASPECT_RATIO, such as X,
+ * cannot name a mode's picture aspect ratio, so when it sets the mode an
+ * output already runs, the mode differs from the console's only in that and
+ * drm_atomic_helper_check_modeset() turns it into a full modeset. On the Pi 5
+ * that turned the screen off for 0.7 s right after the desktop appeared. Keep
+ * the aspect ratio the output already sends in that case.
+ */
+static void vc4_keep_aspect_ratio(struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *old_state, *new_state;
+	struct drm_display_mode mode;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_state, new_state, i) {
+		if (!old_state->active || !new_state->active ||
+		    new_state->mode.picture_aspect_ratio != HDMI_PICTURE_ASPECT_NONE ||
+		    old_state->mode.picture_aspect_ratio == HDMI_PICTURE_ASPECT_NONE)
+			continue;
+		drm_mode_copy(&mode, &new_state->mode);
+		mode.picture_aspect_ratio = old_state->mode.picture_aspect_ratio;
+		mode.flags &= ~DRM_MODE_FLAG_PIC_AR_MASK;
+		mode.flags |= old_state->mode.flags & DRM_MODE_FLAG_PIC_AR_MASK;
+		if (drm_mode_equal(&mode, &old_state->mode))
+			drm_mode_copy(&new_state->mode, &mode);
+	}
+}
+
 static int
 vc4_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 {
 	int ret;
+
+	vc4_keep_aspect_ratio(state);
 
 	ret = vc4_pv_muxing_atomic_check(dev, state);
 	if (ret)

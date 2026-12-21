@@ -225,6 +225,13 @@ struct vc4_hdmi {
 	bool boot_running;
 
 	/**
+	 * @reset_pending: The block reset was held back at display start
+	 * because the other HDMI output was being taken over, and is done by
+	 * the first enable instead (#114).
+	 */
+	bool reset_pending;
+
+	/**
 	 * @scdc_enabled: Is the HDMI controller currently running with
 	 * the scrambler on? Protected by @mutex.
 	 */

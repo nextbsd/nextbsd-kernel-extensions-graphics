@@ -1709,6 +1709,11 @@ static void vc4_hdmi_encoder_pre_crtc_configure(struct drm_encoder *encoder,
 		goto err_dev_exit;
 	}
 
+	if (vc4_hdmi->reset_pending) {
+		vc4_hdmi->reset_pending = false;
+		vc4_hdmi->variant->reset(vc4_hdmi);
+	}
+
 	/*
 	 * As stated in RPi's vc4 firmware "HDMI state machine (HSM) clock must
 	 * be faster than pixel clock, infinitesimally faster, tested in
@@ -3868,6 +3873,17 @@ vc4_hdmi_fw_display_power(struct vc4_hdmi *vc4_hdmi, bool on)
 	(void)rpi_firmware_property_list(fw, &pwr, sizeof(pwr));
 }
 
+static bool vc4_hdmi_other_output_taken_over(struct vc4_hdmi *vc4_hdmi)
+{
+	struct drm_device *drm = vc4_hdmi->connector.dev;
+	struct vc4_dev *vc4;
+
+	if (drm == NULL)
+		return (false);
+	vc4 = to_vc4_dev(drm);
+	return (vc4->hvs != NULL && vc4->hvs->boot_outputs != 0);
+}
+
 static int vc4_hdmi_runtime_resume(struct device *dev)
 {
 	struct vc4_hdmi *vc4_hdmi = dev_get_drvdata(dev);
@@ -3948,8 +3964,21 @@ static int vc4_hdmi_runtime_resume(struct device *dev)
 	 * off an output the firmware left running, which is being taken over
 	 * instead. See vc4_hdmi_encoder_boot_adopt().
 	 */
-	if (vc4_hdmi->variant->reset && !vc4_hdmi->boot_running)
-		vc4_hdmi->variant->reset(vc4_hdmi);
+	if (vc4_hdmi->variant->reset && !vc4_hdmi->boot_running) {
+		/*
+		 * DEVIATION (#114): not while the other HDMI output is being
+		 * taken over. On the Pi 4 the reset of HDMI1 knocks HDMI0 out
+		 * of HDMI mode for two frames (measured: HDMI0's
+		 * SCHEDULER_CONTROL HDMI_ACTIVE dropped from the HDMI1 reset
+		 * on), and the sink blanks 0.46 s to resync. The reset is
+		 * done by this output's first enable instead, which is where
+		 * Linux's runtime PM would do it.
+		 */
+		if (vc4_hdmi_other_output_taken_over(vc4_hdmi))
+			vc4_hdmi->reset_pending = true;
+		else
+			vc4_hdmi->variant->reset(vc4_hdmi);
+	}
 
 #ifdef CONFIG_DRM_VC4_HDMI_CEC
 	spin_lock_irqsave(&vc4_hdmi->hw_lock, flags);

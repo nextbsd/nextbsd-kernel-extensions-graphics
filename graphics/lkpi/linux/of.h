@@ -193,10 +193,10 @@ int	 of_property_match_string(const struct device_node *np,
 
 
 /*
- * The I2C adapter behind a device-tree node. See lkpi_of.c: this returns NULL
- * on bcm2712 because the DDC controller ("brcm,brcmstb-i2c") has no FreeBSD
- * driver, which makes vc4_hdmi defer. Declared so the call compiles and the
- * limitation is visible rather than a link error.
+ * The I2C adapter behind a device-tree node. See lkpi_of.c: it wraps an
+ * attached iichb controller (brcmstb_iic for the bcm2712 DDC buses) and
+ * returns NULL while none has attached for that node. A non-NULL result is
+ * held with get_device(); release it with put_device(&adapter->dev).
  */
 struct i2c_adapter;
 struct i2c_adapter *of_find_i2c_adapter_by_node(struct device_node *np);

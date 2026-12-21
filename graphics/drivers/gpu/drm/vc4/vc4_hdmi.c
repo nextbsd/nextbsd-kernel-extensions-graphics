@@ -1154,10 +1154,16 @@ static void vc4_hdmi_encoder_post_crtc_powerdown(struct drm_encoder *encoder,
 	if (vc4_hdmi->variant->phy_disable)
 		vc4_hdmi->variant->phy_disable(vc4_hdmi);
 
-	/* we no longer require a minimum clock rate */
+	/*
+	 * DEVIATION (#51): the pixel and pixel BVB clocks stay on. They are
+	 * firmware clocks, and on Linux turning them off never reaches the
+	 * firmware, so the driver is written for clocks that keep running:
+	 * the next enable writes the pixelvalve (drm_crtc_vblank_on()) before
+	 * vc4_hdmi_encoder_pre_crtc_configure() turns them back on. Here
+	 * rpi_fw_clocks gates them for real, and that access hung the Pi 4
+	 * when the display woke up from display sleep.
+	 */
 	clk_set_min_rate(vc4_hdmi->pixel_bvb_clock, 0);
-	clk_disable_unprepare(vc4_hdmi->pixel_bvb_clock);
-	clk_disable_unprepare(vc4_hdmi->pixel_clock);
 
 	ret = pm_runtime_put(&vc4_hdmi->pdev->dev);
 	if (ret < 0)
@@ -1738,10 +1744,12 @@ static void vc4_hdmi_encoder_pre_crtc_configure(struct drm_encoder *encoder,
 		goto err_put_runtime_pm;
 	}
 
-	ret = clk_prepare_enable(vc4_hdmi->pixel_clock);
-	if (ret) {
-		drm_err(drm, "Failed to turn on pixel clock: %d\n", ret);
-		goto err_put_runtime_pm;
+	if (!vc4_hdmi->pixel_clocks_on) {
+		ret = clk_prepare_enable(vc4_hdmi->pixel_clock);
+		if (ret) {
+			drm_err(drm, "Failed to turn on pixel clock: %d\n", ret);
+			goto err_put_runtime_pm;
+		}
 	}
 
 	vc4_hdmi_cec_update_clk_div(vc4_hdmi);
@@ -1759,10 +1767,13 @@ static void vc4_hdmi_encoder_pre_crtc_configure(struct drm_encoder *encoder,
 		goto err_disable_pixel_clock;
 	}
 
-	ret = clk_prepare_enable(vc4_hdmi->pixel_bvb_clock);
-	if (ret) {
-		drm_err(drm, "Failed to turn on pixel bvb clock: %d\n", ret);
-		goto err_disable_pixel_clock;
+	if (!vc4_hdmi->pixel_clocks_on) {
+		ret = clk_prepare_enable(vc4_hdmi->pixel_bvb_clock);
+		if (ret) {
+			drm_err(drm, "Failed to turn on pixel bvb clock: %d\n", ret);
+			goto err_disable_pixel_clock;
+		}
+		vc4_hdmi->pixel_clocks_on = true;
 	}
 
 
@@ -1789,7 +1800,8 @@ static void vc4_hdmi_encoder_pre_crtc_configure(struct drm_encoder *encoder,
 	return;
 
 err_disable_pixel_clock:
-	clk_disable_unprepare(vc4_hdmi->pixel_clock);
+	if (!vc4_hdmi->pixel_clocks_on)
+		clk_disable_unprepare(vc4_hdmi->pixel_clock);
 err_put_runtime_pm:
 	pm_runtime_put(&vc4_hdmi->pdev->dev);
 err_dev_exit:
@@ -4069,6 +4081,7 @@ int vc4_hdmi_display_start(struct drm_encoder *encoder)
 		clk_prepare_enable(vc4_hdmi->pixel_clock);
 		clk_prepare_enable(vc4_hdmi->hsm_clock);
 		clk_prepare_enable(vc4_hdmi->pixel_bvb_clock);
+		vc4_hdmi->pixel_clocks_on = true;
 	}
 
 	return 0;

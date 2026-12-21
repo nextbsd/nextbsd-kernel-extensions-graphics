@@ -95,6 +95,7 @@ SRCS	+=			\
 	ofw_bus_if.h		\
 	vnode_if.h		\
 	clknode_if.h		\
+	iicbus_if.h		\
 	channel_if.h		\
 	feeder_if.h		\
 	mixer_if.h		\

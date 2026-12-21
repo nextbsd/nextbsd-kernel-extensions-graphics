@@ -844,15 +844,20 @@ static void vc4_crtc_atomic_enable(struct drm_crtc *crtc,
 	 */
 	drm_crtc_vblank_on(crtc);
 
-	vc4_hvs_atomic_enable(crtc, state);
+	if (adopt && vc4_crtc->boot_channel ==
+	    to_vc4_crtc_state(new_state)->assigned_channel)
+		vc4_hvs_atomic_adopt(crtc);
+	else
+		vc4_hvs_atomic_enable(crtc, state);
 
 	if (adopt) {
 		struct vc4_crtc_state *vc4_state = to_vc4_crtc_state(new_state);
 
 		/*
-		 * DEVIATION (#114): the muxing commit has pointed the
-		 * pixelvalve at the channel just assigned; a different one the
-		 * firmware used would keep fetching for nobody.
+		 * DEVIATION (#114): if the firmware's channel could not be
+		 * kept, the muxing commit has pointed the pixelvalve at the one
+		 * just assigned, and the firmware's would keep fetching for
+		 * nobody.
 		 */
 		if (vc4_crtc->boot_channel != vc4_state->assigned_channel)
 			vc4_hvs_stop_channel(vc4->hvs, vc4_crtc->boot_channel);

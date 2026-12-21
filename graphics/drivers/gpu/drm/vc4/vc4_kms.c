@@ -1014,6 +1014,17 @@ static int vc4_pv_muxing_atomic_check(struct drm_device *dev,
 
 		channel = ffs(matching_channels) - 1;
 
+		/*
+		 * DEVIATION (nextbsd-kernel-extensions-graphics#114): an
+		 * output taken over from the firmware keeps the channel the
+		 * firmware feeds it from. A channel enabled under the running
+		 * pixelvalve never starts (measured on the Pi 4: DISPSTAT stays
+		 * DISABLED, so no frame and no flip completes).
+		 */
+		if (vc4_crtc->boot_running &&
+		    (matching_channels & BIT(vc4_crtc->boot_channel)))
+			channel = vc4_crtc->boot_channel;
+
 		drm_dbg(dev, "Assigned HVS channel %d to CRTC %s\n", channel, crtc->name);
 		new_vc4_crtc_state->assigned_channel = channel;
 		unassigned_channels &= ~BIT(channel);

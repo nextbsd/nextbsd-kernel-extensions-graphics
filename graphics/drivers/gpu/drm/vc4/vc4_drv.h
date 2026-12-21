@@ -1171,6 +1171,7 @@ void vc4_hvs_unmask_underrun(struct vc4_hvs *hvs, int channel);
 void vc4_hvs_mask_underrun(struct vc4_hvs *hvs, int channel);
 int vc4_hvs_debugfs_init(struct drm_minor *minor);
 int vc4_hvs_display_start(struct vc4_hvs *hvs);
+void vc4_hvs_atomic_adopt(struct drm_crtc *crtc);
 
 /* vc4_kms.c */
 int vc4_kms_load(struct drm_device *dev);

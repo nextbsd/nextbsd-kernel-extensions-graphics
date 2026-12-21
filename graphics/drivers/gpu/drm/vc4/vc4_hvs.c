@@ -1236,6 +1236,20 @@ void vc4_hvs_atomic_enable(struct drm_crtc *crtc,
 		vc4_hvs_init_channel(vc4->hvs, crtc, mode, oneshot);
 }
 
+/*
+ * DEVIATION (nextbsd-kernel-extensions-graphics#114): the enable of an output
+ * taken over from the firmware on the channel the firmware runs it from. The
+ * channel keeps running and switches to our display list at the next frame,
+ * like a page flip; vc4_hvs_init_channel() would reset it under the running
+ * pixelvalve, and a reset channel does not start again until the pixelvalve
+ * is restarted.
+ */
+void vc4_hvs_atomic_adopt(struct drm_crtc *crtc)
+{
+	vc4_hvs_install_dlist(crtc);
+	vc4_hvs_update_dlist(crtc);
+}
+
 void vc4_hvs_atomic_disable(struct drm_crtc *crtc,
 			    struct drm_atomic_state *state)
 {

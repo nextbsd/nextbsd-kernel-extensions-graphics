@@ -1765,12 +1765,14 @@ static int vc4_hvs_hw_init(struct vc4_hvs *hvs)
 	for (i = 0; i < SCALER_CHANNELS_COUNT; i++) {
 		/*
 		 * DEVIATION (#114): not yet for a channel taken over from the
-		 * firmware; vc4_hvs_release_boot_channel() enables it once the
-		 * driver owns the channel. Until then nothing here handles its
+		 * firmware, which leaves it on; vc4_hvs_release_boot_channel()
+		 * enables it once the driver owns the channel. Until then nothing here handles its
 		 * status, and an error that stays asserted would raise the
 		 * interrupt without end.
 		 */
-		if (!(hvs->boot_channels & BIT(i)))
+		if (hvs->boot_channels & BIT(i))
+			dispctrl &= ~SCALER_DISPCTRL_DISPEIRQ(i);
+		else
 			dispctrl |= SCALER_DISPCTRL_DISPEIRQ(i);
 	}
 
@@ -1800,6 +1802,17 @@ static int vc4_hvs_hw_init(struct vc4_hvs *hvs)
 			      SCALER5_DISPCTRL_DSPEISLUR(0) |
 			      SCALER5_DISPCTRL_DSPEISLUR(1) |
 			      SCALER5_DISPCTRL_DSPEISLUR(2) |
+			      /*
+			       * DEVIATION (#114): the firmware leaves the
+			       * vertical start interrupts on when it is not
+			       * told to let go of the display. Nothing here
+			       * acknowledges them, so one running channel
+			       * raised the HVS interrupt about 800000 times a
+			       * second (measured on the Pi 4).
+			       */
+			      SCALER5_DISPCTRL_DSPEIVST(0) |
+			      SCALER5_DISPCTRL_DSPEIVST(1) |
+			      SCALER5_DISPCTRL_DSPEIVST(2) |
 			      SCALER_DISPCTRL_SCLEIRQ);
 
 

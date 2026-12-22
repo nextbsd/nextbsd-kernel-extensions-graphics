@@ -1,0 +1,50 @@
+NextBSD: the i915 takeover shows the splash, not a black screen
+
+diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
+index 22a5135..0ca859a 100644
+--- a/drivers/gpu/drm/linux_fb.c
++++ b/drivers/gpu/drm/linux_fb.c
+@@ -155,11 +155,12 @@ vt_main_vd_fb(void)
+  * NextBSD (E19): make the new fbdev buffer show the boot splash from its
+  * first scanout, before vt_drmfb_postswitch() queues the first commit.
+  *
+- * When the new buffer is the one already on screen (i915 reusing the
+- * firmware framebuffer at the same GGTT offset: same physical base, same
+- * stride), it already shows the splash and is left alone. Otherwise the
+- * kernel paints the boot graphics into it (kPERefreshBootGraphics, Darwin's
+- * IOFramebuffer asking the console to redraw into a new framebuffer), and
++ * The kernel paints the boot graphics into it (kPERefreshBootGraphics,
++ * Darwin's IOFramebuffer asking the console to redraw into a new
++ * framebuffer), even when i915 reuses the firmware framebuffer (same
++ * physical base and stride as the booter's): on a Wyse 5070 that buffer
++ * came up black but for the spinner square, so "it already shows the
++ * splash" did not hold, and repainting identical pixels costs nothing. And
+  * fbdev helpers that draw into a shadow buffer (drm_fbdev_ttm,
+  * drm_fbdev_shmem, ...) get a synchronous damage flush so the pixels are in
+  * the scanout buffer before the modeset shows it. The deferred damage worker
+@@ -169,15 +170,10 @@ static void
+ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
+     struct linux_fb_info *fb_info)
+ {
+-	struct fb_info *boot, *fb;
++	struct fb_info *fb;
+ 	struct drm_clip_rect clip;
+ 
+ 	fb = &fb_info->fbio;
+-	boot = vt_main_vd_fb();
+-	if (boot != NULL && boot->fb_pbase != 0 &&
+-	    boot->fb_pbase == fb->fb_pbase && boot->fb_stride == fb->fb_stride)
+-		return;
+-
+ 	pe_console_op_invoke(fb, kPERefreshBootGraphics);
+ 
+ 	if (fb_helper->funcs == NULL || fb_helper->funcs->fb_dirty == NULL)
+@@ -393,7 +389,7 @@ __register_framebuffer(struct linux_fb_info *fb_info)
+ 	 * NextBSD (E19): with the boot splash on screen, the vt(4) backend
+ 	 * switch is a console move, as when Darwin's IOFramebuffer takes the
+ 	 * console from the booter's framebuffer: pause the spinner, pre-fill
+-	 * the new buffer with the splash unless it already shows it, switch
++	 * the new buffer with the splash, switch
+ 	 * without clearing (vt_drmfb_inherit), point the console at the new
+ 	 * framebuffer, resume. In text mode none of this runs.
+ 	 */

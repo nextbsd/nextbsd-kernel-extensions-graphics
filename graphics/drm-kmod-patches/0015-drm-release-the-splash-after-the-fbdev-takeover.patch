@@ -1,0 +1,219 @@
+NextBSD: the splash stays until the fbdev takeover when X opens the card first
+
+diff --git a/drivers/gpu/drm/drm_auth.c b/drivers/gpu/drm/drm_auth.c
+index e611cc9..5c05c17 100644
+--- a/drivers/gpu/drm/drm_auth.c
++++ b/drivers/gpu/drm/drm_auth.c
+@@ -39,8 +39,13 @@
+ #include "drm_internal.h"
+ 
+ #ifdef __FreeBSD__
++#include <sys/param.h>
+ #include <sys/bus.h>
+ #include <sys/eventhandler.h>
++#include <sys/kernel.h>
++#include <sys/lock.h>
++#include <sys/mutex.h>
++#include <sys/taskqueue.h>
+ 
+ /*
+  * NextBSD (E19): a display server taking or giving up the screen, Darwin's
+@@ -58,11 +63,142 @@ typedef void (*pe_drm_master_fn)(void *, device_t, int);
+ EVENTHANDLER_DECLARE(pe_drm_master, pe_drm_master_fn);
+ 
+ static void
+-drm_pe_master_notify(struct drm_device *dev, int acquired)
++drm_pe_master_invoke(struct drm_device *dev, int acquired)
+ {
+ 	EVENTHANDLER_INVOKE(pe_drm_master,
+ 	    dev->dev != NULL ? dev->dev->bsddev : NULL, acquired);
+ }
++
++/*
++ * NextBSD: a display server can open the card before the driver has put its
++ * fbdev console on the screen (i915 probes every DP and HDMI port for an
++ * EDID first, about a second on a Wyse 5070). Releasing the splash then
++ * makes the fbdev takeover skip painting the splash into the new buffer,
++ * and the screen shows that empty buffer, black, for seconds until the
++ * desktop draws. So the first acquire waits for the fbdev registration
++ * when one is under way, as Darwin's WindowServer only gets the screen
++ * after IOFramebuffer has taken over the boot console. A driver whose
++ * fbdev never registers must not keep the spinner running over the
++ * display server's pixels: the wait ends after PE_MASTER_WAIT_SECONDS.
++ */
++#define	PE_MASTER_WAIT_SECONDS	5
++#define	PE_MAX_FBDEVS		4
++
++static struct mtx pe_master_mtx;
++MTX_SYSINIT(pe_master_mtx, &pe_master_mtx, "drm pe master", MTX_DEF);
++static struct drm_device *pe_fbdev_done[PE_MAX_FBDEVS];
++static struct drm_device *pe_master_deferred;
++static struct timeout_task pe_master_timeout;
++
++static bool
++drm_pe_fbdev_done_locked(struct drm_device *dev)
++{
++	int i;
++
++	for (i = 0; i < PE_MAX_FBDEVS; i++) {
++		if (pe_fbdev_done[i] == dev)
++			return (true);
++	}
++	return (false);
++}
++
++static struct drm_device *
++drm_pe_take_deferred_locked(struct drm_device *dev)
++{
++	if (pe_master_deferred == NULL ||
++	    (dev != NULL && pe_master_deferred != dev))
++		return (NULL);
++	dev = pe_master_deferred;
++	pe_master_deferred = NULL;
++	return (dev);
++}
++
++static void
++drm_pe_master_timeout(void *arg __unused, int pending __unused)
++{
++	struct drm_device *dev;
++
++	mtx_lock(&pe_master_mtx);
++	dev = drm_pe_take_deferred_locked(NULL);
++	mtx_unlock(&pe_master_mtx);
++	if (dev != NULL)
++		drm_pe_master_invoke(dev, 1);
++}
++
++static void
++drm_pe_master_init(void *arg __unused)
++{
++	TIMEOUT_TASK_INIT(taskqueue_thread, &pe_master_timeout, 0,
++	    drm_pe_master_timeout, NULL);
++}
++SYSINIT(drm_pe_master, SI_SUB_DRIVERS, SI_ORDER_ANY, drm_pe_master_init,
++    NULL);
++
++/* Called by linux_fb once a registration attempt for dev is over. */
++void
++drm_pe_fbdev_registered(struct drm_device *dev)
++{
++	int i;
++
++	mtx_lock(&pe_master_mtx);
++	if (!drm_pe_fbdev_done_locked(dev)) {
++		for (i = 0; i < PE_MAX_FBDEVS; i++) {
++			if (pe_fbdev_done[i] == NULL) {
++				pe_fbdev_done[i] = dev;
++				break;
++			}
++		}
++	}
++	dev = drm_pe_take_deferred_locked(dev);
++	mtx_unlock(&pe_master_mtx);
++	if (dev != NULL) {
++		taskqueue_cancel_timeout(taskqueue_thread, &pe_master_timeout,
++		    NULL);
++		drm_pe_master_invoke(dev, 1);
++	}
++}
++
++/* Called when dev goes away, so a later device at the same address waits. */
++void
++drm_pe_fbdev_forget(struct drm_device *dev)
++{
++	int i;
++
++	mtx_lock(&pe_master_mtx);
++	for (i = 0; i < PE_MAX_FBDEVS; i++) {
++		if (pe_fbdev_done[i] == dev)
++			pe_fbdev_done[i] = NULL;
++	}
++	(void)drm_pe_take_deferred_locked(dev);
++	mtx_unlock(&pe_master_mtx);
++}
++
++static void
++drm_pe_master_notify(struct drm_device *dev, int acquired)
++{
++	bool defer;
++
++	mtx_lock(&pe_master_mtx);
++	if (acquired) {
++		defer = dev->fb_helper != NULL &&
++		    !drm_pe_fbdev_done_locked(dev) &&
++		    pe_master_deferred == NULL;
++		if (defer)
++			pe_master_deferred = dev;
++	} else {
++		/* Dropped before the fbdev came: nothing to release. */
++		defer = drm_pe_take_deferred_locked(dev) != NULL;
++	}
++	mtx_unlock(&pe_master_mtx);
++	if (acquired && defer) {
++		taskqueue_enqueue_timeout(taskqueue_thread, &pe_master_timeout,
++		    PE_MASTER_WAIT_SECONDS * hz);
++		return;
++	}
++	if (defer)
++		return;
++	drm_pe_master_invoke(dev, acquired);
++}
+ #endif
+ 
+ /**
+diff --git a/drivers/gpu/drm/drm_drv.c b/drivers/gpu/drm/drm_drv.c
+index ca60139..5ba0a49 100644
+--- a/drivers/gpu/drm/drm_drv.c
++++ b/drivers/gpu/drm/drm_drv.c
+@@ -1043,6 +1043,9 @@ EXPORT_SYMBOL(drm_dev_register);
+ void drm_dev_unregister(struct drm_device *dev)
+ {
+ 	dev->registered = false;
++#ifdef __FreeBSD__
++	drm_pe_fbdev_forget(dev);
++#endif
+ 
+ 	drm_panic_unregister(dev);
+ 
+diff --git a/drivers/gpu/drm/drm_internal.h b/drivers/gpu/drm/drm_internal.h
+index 33b41dd..be72091 100644
+--- a/drivers/gpu/drm/drm_internal.h
++++ b/drivers/gpu/drm/drm_internal.h
+@@ -289,4 +289,10 @@ void drm_framebuffer_print_info(struct drm_printer *p, unsigned int indent,
+ 				const struct drm_framebuffer *fb);
+ void drm_framebuffer_debugfs_init(struct drm_device *dev);
+ 
++#ifdef __FreeBSD__
++/* drm_auth.c: the splash release waits for the fbdev takeover. */
++void drm_pe_fbdev_registered(struct drm_device *dev);
++void drm_pe_fbdev_forget(struct drm_device *dev);
++#endif
++
+ #endif /* __DRM_INTERNAL_H__ */
+diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
+index 0ca859a..884a099 100644
+--- a/drivers/gpu/drm/linux_fb.c
++++ b/drivers/gpu/drm/linux_fb.c
+@@ -44,6 +44,7 @@ __FBSDID("$FreeBSD$");
+ #include "vt_drmfb.h"
+ 
+ #include <drm/drm_fb_helper.h>
++#include "drm_internal.h"
+ #include <linux/fb.h>
+ #include <video/cmdline.h>
+ #undef fb_info
+@@ -434,6 +435,13 @@ linux_register_framebuffer(struct linux_fb_info *fb_info)
+ 	sx_xlock(&linux_fb_mtx);
+ 	rc = __register_framebuffer(fb_info);
+ 	sx_xunlock(&linux_fb_mtx);
++	/*
++	 * A display server that opened the card meanwhile gets the screen
++	 * now, with the splash in the new buffer (drm_auth.c). Outside the
++	 * lock: releasing the splash draws on the console.
++	 */
++	drm_pe_fbdev_registered(
++	    ((struct drm_fb_helper *)fb_info->fbio.fb_priv)->dev);
+ 	return (rc);
+ }
+ 

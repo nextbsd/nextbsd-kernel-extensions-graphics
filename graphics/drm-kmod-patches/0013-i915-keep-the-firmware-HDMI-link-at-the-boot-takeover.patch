@@ -1,0 +1,34 @@
+NextBSD: no 0.7 s blank when i915 takes over the firmware picture on HDMI
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display.c b/drivers/gpu/drm/i915/display/intel_display.c
+index 2b4552c..98c7b53 100644
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -5763,6 +5763,27 @@ static void intel_crtc_check_fastset(const struct intel_crtc_state *old_crtc_sta
+ 	if (old_crtc_state->vrr.in_range != new_crtc_state->vrr.in_range)
+ 		new_crtc_state->update_lrr = false;
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD: taking over the boot picture on HDMI, keep what the firmware
++	 * sends. The GOP of a Wyse 5070 puts its own AVI infoframe (no VIC, a
++	 * 14:9 active aspect) and no SPD on the link, and rounds the PLL
++	 * fraction one step differently (pll2 0x1a6667 vs 0x1a6666) for the
++	 * same port clock. Any of those forced a full modeset at the first
++	 * fbdev commit: the monitor lost the signal for 0.7 s between the
++	 * firmware picture and the boot splash. The infoframes are metadata
++	 * the sink already accepted, and an equal port clock is the same pixel
++	 * rate, so adopting both keeps the link up; the driver's own values
++	 * take effect at the next real modeset.
++	 */
++	if (old_crtc_state->inherited &&
++	    intel_crtc_has_type(new_crtc_state, INTEL_OUTPUT_HDMI) &&
++	    old_crtc_state->port_clock == new_crtc_state->port_clock) {
++		new_crtc_state->infoframes = old_crtc_state->infoframes;
++		new_crtc_state->dpll_hw_state = old_crtc_state->dpll_hw_state;
++	}
++#endif
++
+ 	if (!intel_pipe_config_compare(old_crtc_state, new_crtc_state, true))
+ 		drm_dbg_kms(&i915->drm, "[CRTC:%d:%s] fastset requirement not met, forcing full modeset\n",
+ 			    crtc->base.base.id, crtc->base.name);

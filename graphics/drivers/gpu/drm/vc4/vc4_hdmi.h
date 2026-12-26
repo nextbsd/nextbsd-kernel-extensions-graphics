@@ -216,6 +216,12 @@ struct vc4_hdmi {
 	bool scdc_enabled;
 
 	/**
+	 * @scdc_responds: Did the sink answer an SCDC read when its EDID was
+	 * last read? DEVIATION: not in upstream, see vc4_hdmi_probe_scdc().
+	 */
+	bool scdc_responds;
+
+	/**
 	 * @output_bpc: Copy of @drm_connector_state.hdmi.output_bpc for
 	 * use outside of KMS hooks. Protected by @mutex.
 	 */

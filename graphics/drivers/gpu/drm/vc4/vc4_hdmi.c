@@ -2073,6 +2073,8 @@ vc4_hdmi_encoder_mode_valid(struct drm_encoder *encoder,
 			    const struct drm_display_mode *mode)
 {
 	struct vc4_hdmi *vc4_hdmi = encoder_to_vc4_hdmi(encoder);
+	const struct drm_display_info *info =
+		&vc4_hdmi->connector.display_info;
 	unsigned long long rate;
 
 	if (vc4_hdmi->variant->unsupported_odd_h_timings &&
@@ -2082,6 +2084,14 @@ vc4_hdmi_encoder_mode_valid(struct drm_encoder *encoder,
 		return MODE_H_ILLEGAL;
 
 	rate = drm_hdmi_compute_mode_clock(mode, 8, HDMI_COLORSPACE_RGB);
+
+	/*
+	 * DEVIATION: the HDMI state helper refuses a clock above the display's
+	 * own limit, but only when the mode is set. Do not offer it either.
+	 */
+	if (info->max_tmds_clock && rate > info->max_tmds_clock * 1000ULL)
+		return MODE_CLOCK_HIGH;
+
 	return vc4_hdmi_connector_clock_valid(&vc4_hdmi->connector, mode, rate);
 }
 

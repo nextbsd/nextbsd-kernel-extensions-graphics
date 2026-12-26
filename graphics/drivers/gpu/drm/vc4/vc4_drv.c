@@ -31,6 +31,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/dma-direct.h>
 
+#include <drm/drm_client.h>
 #include <drm/drm_aperture.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
@@ -442,6 +443,15 @@ static void vc4_fbdev_start(struct drm_device *drm)
 		struct drm_connector_list_iter conn_iter;
 		struct drm_connector *conn;
 
+		/*
+		 * NextBSD (E93): the Pi has one display controller, and on a
+		 * graphics boot the firmware's framebuffer is the console, so
+		 * fbdev keeps the firmware's mode (drm-kmod patch 0014)
+		 * instead of the connector's preferred one -- on a 4K monitor
+		 * the firmware boots at 1920x1080, and the takeover used to
+		 * jump to 3840x2160. A text boot records nothing.
+		 */
+		(void)drm_client_adopt_boot_console(drm);
 		drm_fbdev_dma_setup(drm, 16);
 
 		/*

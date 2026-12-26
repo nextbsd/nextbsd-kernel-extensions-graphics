@@ -19,6 +19,7 @@
 #include <linux/vt_kern.h>
 #endif
 
+#include <drm/drm_client.h>
 #include <drm/drm_aperture.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
@@ -104,6 +105,13 @@ static int vbox_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_irq_fini;
 
+#ifdef __FreeBSD__
+	/*
+	 * NextBSD (E93): if this is the display the booter set up, fbdev
+	 * keeps its mode (drm-kmod patch 0014).
+	 */
+	(void)drm_client_adopt_boot_console_pci(&vbox->ddev, pdev);
+#endif
 	drm_fbdev_ttm_setup(&vbox->ddev, 32);
 
 	return 0;

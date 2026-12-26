@@ -450,14 +450,9 @@ static void vc4_fbdev_start(struct drm_device *drm)
 		 * instead of the connector's preferred one -- on a 4K monitor
 		 * the firmware boots at 1920x1080, and the takeover used to
 		 * jump to 3840x2160. A text boot records nothing.
-		 *
-		 * 32 bpp, not upstream's 16: the firmware framebuffer is
-		 * 32 bpp (framebuffer_depth=32), so the console keeps its
-		 * depth through the takeover; at 16 the boot splash's grey
-		 * and blue shift (nextbsd#1063).
 		 */
 		(void)drm_client_adopt_boot_console(drm);
-		drm_fbdev_dma_setup(drm, 32);
+		drm_fbdev_dma_setup(drm, 16);
 
 		/*
 		 * DEVIATION (#51): probe the connectors explicitly.

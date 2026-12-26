@@ -754,6 +754,17 @@ static void vc4_hdmi_connector_reset(struct drm_connector *connector)
 {
 	drm_atomic_helper_connector_reset(connector);
 	__drm_atomic_helper_connector_hdmi_reset(connector, connector->state);
+	/*
+	 * DEVIATION: 8 bpc unless user space asks for more ("max bpc").
+	 *
+	 * raspberrypi/linux, which this driver comes from, defaults to 8 in the
+	 * DRM core. drm-kmod has the mainline core, which defaults to the
+	 * connector's maximum, 12 here, so every sink with deep color got a
+	 * TMDS clock 1.5 times the pixel clock: 362 MHz for 2560x1440@60 and
+	 * 445 MHz for 3840x2160@30. Both are above 340 MHz and then need
+	 * scrambling, although at 8 bpc neither does.
+	 */
+	connector->state->max_requested_bpc = 8;
 	drm_atomic_helper_connector_tv_margins_reset(connector);
 }
 

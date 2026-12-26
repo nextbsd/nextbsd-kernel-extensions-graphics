@@ -551,14 +551,20 @@ vc4_hdmi_fw_get_edid_block(void *data, u8 *buf, unsigned int block, size_t len)
 }
 
 /*
- * EDID from whichever source this board actually has. See the note above.
+ * EDID from whichever source this board actually has. See the note above. The
+ * firmware is also asked when the read over the bus fails, so a display whose
+ * EDID the bus cannot get does not end up with the 1024x768 fallback modes.
  */
 static const struct drm_edid *
 vc4_hdmi_read_edid(struct vc4_hdmi *vc4_hdmi, struct drm_connector *connector)
 {
+	const struct drm_edid *drm_edid;
 
-	if (vc4_hdmi->ddc != NULL)
-		return (drm_edid_read_ddc(connector, vc4_hdmi->ddc));
+	if (vc4_hdmi->ddc != NULL) {
+		drm_edid = drm_edid_read_ddc(connector, vc4_hdmi->ddc);
+		if (drm_edid != NULL)
+			return (drm_edid);
+	}
 	return (drm_edid_read_custom(connector, vc4_hdmi_fw_get_edid_block,
 	    vc4_hdmi));
 }
@@ -672,12 +678,13 @@ static int vc4_hdmi_connector_detect_ctx(struct drm_connector *connector,
 		/*
 		 * #137: forcing both ports (#63) made the empty one connected
 		 * too, with fallback modes only, and X mirrored it with the
-		 * real monitor at 1024x768. Without a DDC adapter the EDID
-		 * comes from the firmware, which knows which port has a
-		 * display, so that decides; vc4_hdmi_bsd_snd_has_sink() goes
-		 * by the same rule.
+		 * real monitor at 1024x768. So a port counts as connected only
+		 * if a display answers on its DDC bus or the firmware, which
+		 * knows which port has a display, has an EDID for it. Having a
+		 * DDC adapter says nothing: both ports have one.
 		 */
-		if (vc4_hdmi->ddc != NULL || vc4_hdmi_fw_has_edid(vc4_hdmi)) {
+		if ((vc4_hdmi->ddc != NULL && drm_probe_ddc(vc4_hdmi->ddc)) ||
+		    vc4_hdmi_fw_has_edid(vc4_hdmi)) {
 			status = connector_status_connected;
 		}
 	} else if (vc4_hdmi->hpd_gpio) {

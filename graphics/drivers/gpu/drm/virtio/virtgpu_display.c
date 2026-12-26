@@ -89,6 +89,27 @@ static void virtio_gpu_crtc_mode_set_nofb(struct drm_crtc *crtc)
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
 
+#ifdef __FreeBSD__
+	/*
+	 * NextBSD (E93): adopt the running scanout, don't blank it. While the
+	 * host still shows the framebuffer base virtio_gpu(4) handed over (the
+	 * boot splash, nextbsd-kernel patch 0112), this first modeset is a
+	 * takeover, not a mode change. Upstream's SET_SCANOUT with resource 0
+	 * here turns the scanout off: QEMU and UTM drop the display surface and
+	 * show black until a later scanout, and on UTM the primary plane's
+	 * SET_SCANOUT of the new resource in this same commit does not bring
+	 * the picture back. Skip it: that SET_SCANOUT (in
+	 * virtio_gpu_primary_plane_update(), needs_modeset is set by
+	 * atomic_flush) moves the scanout from base's resource straight to the
+	 * new fbdev buffer, which drm-kmod patch 0010 has already filled with
+	 * the splash and which the plane update transfers first. The size comes
+	 * with it, so this holds even if the mode changes. Darwin's
+	 * IOFramebuffer likewise takes the booter's framebuffer over without a
+	 * blank. Every later modeset keeps upstream's behaviour.
+	 */
+	if (virtio_gpu_bsd_handoff_live(vgdev))
+		return;
+#endif
 	virtio_gpu_cmd_set_scanout(vgdev, output->index, 0,
 				   crtc->mode.hdisplay,
 				   crtc->mode.vdisplay, 0, 0);

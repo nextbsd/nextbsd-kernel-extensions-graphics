@@ -548,6 +548,7 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 #ifdef __FreeBSD__
 /* virtgpu_vq.c */
 void virtio_gpu_bsd_handoff_done(struct virtio_gpu_device *vgdev);
+bool virtio_gpu_bsd_handoff_live(struct virtio_gpu_device *vgdev);
 #endif
 
 #ifdef __FreeBSD__

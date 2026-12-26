@@ -1040,6 +1040,31 @@ static int vc6_hvs_init_channel(struct vc4_hvs *hvs, struct drm_crtc *crtc,
 	return 0;
 }
 
+/*
+ * DEVIATION (nextbsd-kernel-extensions-graphics#114): give a channel taken
+ * over from the firmware the interrupt vc4_hvs_hw_init() held back, once the
+ * driver owns it: after its display list is installed, or after it was
+ * stopped. Its end-of-frame interrupt frees the stale display lists.
+ */
+static void vc4_hvs_release_boot_channel(struct vc4_hvs *hvs,
+					 unsigned int chan)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hvs->mm_lock, flags);
+	if (hvs->boot_channels & BIT(chan)) {
+		hvs->boot_channels &= ~BIT(chan);
+		if (hvs->vc4->gen <= VC4_GEN_5) {
+			HVS_WRITE(SCALER_DISPSTAT,
+				  SCALER_DISPSTAT_IRQMASK(chan));
+			HVS_WRITE(SCALER_DISPCTRL,
+				  HVS_READ(SCALER_DISPCTRL) |
+				  SCALER_DISPCTRL_DISPEIRQ(chan));
+		}
+	}
+	spin_unlock_irqrestore(&hvs->mm_lock, flags);
+}
+
 static void __vc4_hvs_stop_channel(struct vc4_hvs *hvs, unsigned int chan)
 {
 	struct vc4_dev *vc4 = hvs->vc4;
@@ -1069,6 +1094,7 @@ static void __vc4_hvs_stop_channel(struct vc4_hvs *hvs, unsigned int chan)
 		     SCALER_DISPSTATX_EMPTY);
 
 out:
+	vc4_hvs_release_boot_channel(hvs, chan);
 	drm_dev_exit(idx);
 }
 
@@ -1234,6 +1260,24 @@ void vc4_hvs_atomic_enable(struct drm_crtc *crtc,
 		vc6_hvs_init_channel(vc4->hvs, crtc, mode, oneshot);
 	else
 		vc4_hvs_init_channel(vc4->hvs, crtc, mode, oneshot);
+}
+
+/*
+ * DEVIATION (nextbsd-kernel-extensions-graphics#114): the enable of an output
+ * taken over from the firmware on the channel the firmware runs it from. The
+ * channel keeps running and switches to our display list at the next frame,
+ * like a page flip; vc4_hvs_init_channel() would reset it under the running
+ * pixelvalve, and a reset channel does not start again until the pixelvalve
+ * is restarted.
+ */
+void vc4_hvs_atomic_adopt(struct drm_crtc *crtc)
+{
+	struct vc4_dev *vc4 = to_vc4_dev(crtc->dev);
+	struct vc4_crtc_state *vc4_state = to_vc4_crtc_state(crtc->state);
+
+	vc4_hvs_install_dlist(crtc);
+	vc4_hvs_update_dlist(crtc);
+	vc4_hvs_release_boot_channel(vc4->hvs, vc4_state->assigned_channel);
 }
 
 void vc4_hvs_atomic_disable(struct drm_crtc *crtc,
@@ -1678,35 +1722,59 @@ static int vc4_hvs_hw_init(struct vc4_hvs *hvs)
 {
 	struct vc4_dev *vc4 = hvs->vc4;
 	u32 dispctrl, reg;
+	unsigned int i;
 
 	dispctrl = HVS_READ(SCALER_DISPCTRL);
 	dispctrl |= SCALER_DISPCTRL_ENABLE;
 	HVS_WRITE(SCALER_DISPCTRL, dispctrl);
 
-	reg = HVS_READ(SCALER_DISPECTRL);
-	reg &= ~SCALER_DISPECTRL_DSP2_MUX_MASK;
-	HVS_WRITE(SCALER_DISPECTRL,
-		  reg | VC4_SET_FIELD(0, SCALER_DISPECTRL_DSP2_MUX));
+	/*
+	 * DEVIATION (nextbsd-kernel-extensions-graphics#114): leave the mux of
+	 * an output taken over from the firmware alone. Disconnecting it would
+	 * starve the running pixelvalve until the first commit.
+	 */
+	if (!(hvs->boot_outputs & BIT(2))) {
+		reg = HVS_READ(SCALER_DISPECTRL);
+		reg &= ~SCALER_DISPECTRL_DSP2_MUX_MASK;
+		HVS_WRITE(SCALER_DISPECTRL,
+			  reg | VC4_SET_FIELD(0, SCALER_DISPECTRL_DSP2_MUX));
+	}
 
-	reg = HVS_READ(SCALER_DISPCTRL);
-	reg &= ~SCALER_DISPCTRL_DSP3_MUX_MASK;
-	HVS_WRITE(SCALER_DISPCTRL,
-		  reg | VC4_SET_FIELD(3, SCALER_DISPCTRL_DSP3_MUX));
+	if (!(hvs->boot_outputs & BIT(3))) {
+		reg = HVS_READ(SCALER_DISPCTRL);
+		reg &= ~SCALER_DISPCTRL_DSP3_MUX_MASK;
+		HVS_WRITE(SCALER_DISPCTRL,
+			  reg | VC4_SET_FIELD(3, SCALER_DISPCTRL_DSP3_MUX));
+	}
 
-	reg = HVS_READ(SCALER_DISPEOLN);
-	reg &= ~SCALER_DISPEOLN_DSP4_MUX_MASK;
-	HVS_WRITE(SCALER_DISPEOLN,
-		  reg | VC4_SET_FIELD(3, SCALER_DISPEOLN_DSP4_MUX));
+	if (!(hvs->boot_outputs & BIT(4))) {
+		reg = HVS_READ(SCALER_DISPEOLN);
+		reg &= ~SCALER_DISPEOLN_DSP4_MUX_MASK;
+		HVS_WRITE(SCALER_DISPEOLN,
+			  reg | VC4_SET_FIELD(3, SCALER_DISPEOLN_DSP4_MUX));
+	}
 
-	reg = HVS_READ(SCALER_DISPDITHER);
-	reg &= ~SCALER_DISPDITHER_DSP5_MUX_MASK;
-	HVS_WRITE(SCALER_DISPDITHER,
-		  reg | VC4_SET_FIELD(3, SCALER_DISPDITHER_DSP5_MUX));
+	if (!(hvs->boot_outputs & BIT(5))) {
+		reg = HVS_READ(SCALER_DISPDITHER);
+		reg &= ~SCALER_DISPDITHER_DSP5_MUX_MASK;
+		HVS_WRITE(SCALER_DISPDITHER,
+			  reg | VC4_SET_FIELD(3, SCALER_DISPDITHER_DSP5_MUX));
+	}
 
 	dispctrl = HVS_READ(SCALER_DISPCTRL);
-	dispctrl |= SCALER_DISPCTRL_DISPEIRQ(0) |
-		    SCALER_DISPCTRL_DISPEIRQ(1) |
-		    SCALER_DISPCTRL_DISPEIRQ(2);
+	for (i = 0; i < SCALER_CHANNELS_COUNT; i++) {
+		/*
+		 * DEVIATION (#114): not yet for a channel taken over from the
+		 * firmware, which leaves it on; vc4_hvs_release_boot_channel()
+		 * enables it once the driver owns the channel. Until then nothing here handles its
+		 * status, and an error that stays asserted would raise the
+		 * interrupt without end.
+		 */
+		if (hvs->boot_channels & BIT(i))
+			dispctrl &= ~SCALER_DISPCTRL_DISPEIRQ(i);
+		else
+			dispctrl |= SCALER_DISPCTRL_DISPEIRQ(i);
+	}
 
 	if (vc4->gen == VC4_GEN_4)
 		dispctrl &= ~(SCALER_DISPCTRL_DMAEIRQ |
@@ -1734,6 +1802,17 @@ static int vc4_hvs_hw_init(struct vc4_hvs *hvs)
 			      SCALER5_DISPCTRL_DSPEISLUR(0) |
 			      SCALER5_DISPCTRL_DSPEISLUR(1) |
 			      SCALER5_DISPCTRL_DSPEISLUR(2) |
+			      /*
+			       * DEVIATION (#114): the firmware leaves the
+			       * vertical start interrupts on when it is not
+			       * told to let go of the display. Nothing here
+			       * acknowledges them, so one running channel
+			       * raised the HVS interrupt about 800000 times a
+			       * second (measured on the Pi 4).
+			       */
+			      SCALER5_DISPCTRL_DSPEIVST(0) |
+			      SCALER5_DISPCTRL_DSPEIVST(1) |
+			      SCALER5_DISPCTRL_DSPEIVST(2) |
 			      SCALER_DISPCTRL_SCLEIRQ);
 
 
@@ -2263,6 +2342,21 @@ int vc4_hvs_display_start(struct vc4_hvs *hvs)
 						   nearest_neighbour_kernel);
 		if (ret)
 			return ret;
+	}
+
+	/*
+	 * DEVIATION (#114): keep the firmware's COB layout while it runs a
+	 * channel the driver takes over. Moving the running channel's COB
+	 * range stalls it mid-frame (measured on the Pi 4: DISPBASE1
+	 * 0x4b000f10 -> 0x60103010 left channel 1 stuck at one line, its page
+	 * flips never completed and the HVS interrupt fired several hundred
+	 * thousand times a second). The firmware's layout covers all channels
+	 * without overlap, so it serves the other outputs as well.
+	 */
+	if (hvs->boot_channels) {
+		drm_info(&hvs->vc4->base, "Keeping the firmware's COB layout for HVS channels 0x%x (#114)\n",
+			 hvs->boot_channels);
+		return 0;
 	}
 
 	return vc4_hvs_cob_init(hvs);

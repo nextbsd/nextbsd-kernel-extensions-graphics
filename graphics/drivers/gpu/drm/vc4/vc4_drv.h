@@ -392,6 +392,19 @@ struct vc4_hvs {
 
 	bool bg_fill[HVS_NUM_CHANNELS];
 
+	/*
+	 * HVS outputs (vc4_crtc_data.hvs_output) the firmware left running
+	 * and the driver is taking over; vc4_hvs_hw_init() keeps their muxes
+	 * (nextbsd-kernel-extensions-graphics#114).
+	 */
+	u32 boot_outputs;
+
+	/*
+	 * HVS channels those outputs run from. The firmware's COB layout and
+	 * their error interrupts are left alone while they run (#114).
+	 */
+	u32 boot_channels;
+
 	unsigned long max_core_rate;
 
 	/* Memory manager for CRTCs to allocate space in the display
@@ -564,6 +577,24 @@ struct vc4_encoder {
 	void (*post_crtc_disable)(struct drm_encoder *encoder, struct drm_atomic_state *state);
 	void (*post_crtc_powerdown)(struct drm_encoder *encoder, struct drm_atomic_state *state);
 	void (*vblank)(struct drm_encoder *encoder);
+
+	/*
+	 * Taking over an output the firmware left running, without a modeset
+	 * (nextbsd-kernel-extensions-graphics#114). boot_adopt is called when
+	 * the display is started, before anything is reset, and returns true
+	 * if the encoder is running and will be taken over. boot_matches is
+	 * called from the first enable and returns true if the new state
+	 * needs nothing the encoder is not already doing.
+	 */
+	bool (*boot_adopt)(struct drm_encoder *encoder);
+	bool (*boot_matches)(struct drm_encoder *encoder,
+			     struct drm_atomic_state *state);
+
+	/*
+	 * The CRTC that ran this encoder for the firmware, so the connector
+	 * can offer the firmware's mode as the preferred one (#114).
+	 */
+	struct drm_crtc *boot_crtc;
 };
 
 #define to_vc4_encoder(_encoder)				\
@@ -678,6 +709,17 @@ struct vc4_crtc {
 	 * access to that value.
 	 */
 	unsigned int current_hvs_channel;
+
+	/**
+	 * @boot_running: The firmware left this pixelvalve running and the
+	 * driver is taking it over (nextbsd-kernel-extensions-graphics#114).
+	 * Cleared by the first enable or disable. @boot_channel is the HVS
+	 * channel the firmware fed it from.
+	 */
+	bool boot_running;
+	unsigned int boot_channel;
+	/* PV_HORZA, PV_HORZB, PV_VERTA, PV_VERTB as the firmware left them. */
+	u32 boot_pv[4];
 };
 
 #define to_vc4_crtc(_crtc)					\
@@ -1025,6 +1067,10 @@ int vc4_bo_debugfs_init(struct drm_minor *minor);
 /* vc4_crtc.c */
 extern struct platform_driver vc4_crtc_driver;
 int vc4_crtc_disable_at_boot(struct drm_crtc *crtc);
+void vc4_crtc_adopt_at_boot(struct drm_crtc *crtc);
+bool vc4_crtc_boot_mode_matches(struct drm_crtc *crtc,
+				struct drm_encoder *encoder,
+				const struct drm_display_mode *mode);
 int __vc4_crtc_init(struct drm_device *drm, struct platform_device *pdev,
 		    struct vc4_crtc *vc4_crtc, const struct vc4_crtc_data *data,
 		    struct drm_plane *primary_plane,
@@ -1142,6 +1188,7 @@ void vc4_hvs_unmask_underrun(struct vc4_hvs *hvs, int channel);
 void vc4_hvs_mask_underrun(struct vc4_hvs *hvs, int channel);
 int vc4_hvs_debugfs_init(struct drm_minor *minor);
 int vc4_hvs_display_start(struct vc4_hvs *hvs);
+void vc4_hvs_atomic_adopt(struct drm_crtc *crtc);
 
 /* vc4_kms.c */
 int vc4_kms_load(struct drm_device *dev);

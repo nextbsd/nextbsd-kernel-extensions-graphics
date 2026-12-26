@@ -83,12 +83,64 @@ virtio_gpu_framebuffer_init(struct drm_device *dev,
 	return 0;
 }
 
+#ifdef __FreeBSD__
+/*
+ * NextBSD (E93): does this modeset go straight to a picture? True when
+ * the commit leaves the CRTC on with a visible primary framebuffer. Then
+ * virtio_gpu_primary_plane_update(), later in the same commit, sends
+ * SET_SCANOUT of that framebuffer at the new size (atomic_flush sets
+ * needs_modeset, and drm_atomic_helper_check_modeset() puts the primary
+ * plane in every modeset commit), so the scanout moves from the old
+ * picture to the new one in one step. Upstream turns the scanout off
+ * first, in mode_set_nofb() and, when the mode changes, in
+ * atomic_disable() too (SET_SCANOUT with resource 0): QEMU and UTM drop
+ * the display surface for that and show black until the plane's
+ * SET_SCANOUT, which is the black frame when WindowServer starts.
+ * A modeset that really turns the CRTC off, or leaves it without a
+ * framebuffer, keeps upstream's resource 0.
+ */
+static bool
+virtio_gpu_bsd_modeset_keeps_scanout(struct drm_crtc *crtc,
+				     const struct drm_crtc_state *crtc_state,
+				     const struct drm_plane_state *plane_state)
+{
+	return (crtc_state != NULL && crtc_state->active &&
+		plane_state != NULL && plane_state->crtc == crtc &&
+		plane_state->fb != NULL && plane_state->visible);
+}
+#endif
+
 static void virtio_gpu_crtc_mode_set_nofb(struct drm_crtc *crtc)
 {
 	struct drm_device *dev = crtc->dev;
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
 
+#ifdef __FreeBSD__
+	/*
+	 * NextBSD (E93): adopt the running scanout, don't blank it. While the
+	 * host still shows the framebuffer base virtio_gpu(4) handed over (the
+	 * boot splash, nextbsd-kernel patch 0112), this first modeset is a
+	 * takeover, not a mode change. Upstream's SET_SCANOUT with resource 0
+	 * here turns the scanout off: QEMU and UTM drop the display surface and
+	 * show black until a later scanout, and on UTM the primary plane's
+	 * SET_SCANOUT of the new resource in this same commit does not bring
+	 * the picture back. Skip it: that SET_SCANOUT (in
+	 * virtio_gpu_primary_plane_update(), needs_modeset is set by
+	 * atomic_flush) moves the scanout from base's resource straight to the
+	 * new fbdev buffer, which drm-kmod patch 0010 has already filled with
+	 * the splash and which the plane update transfers first. The size comes
+	 * with it, so this holds even if the mode changes. Darwin's
+	 * IOFramebuffer likewise takes the booter's framebuffer over without a
+	 * blank. Every later modeset keeps upstream's behaviour.
+	 */
+	if (virtio_gpu_bsd_handoff_live(vgdev))
+		return;
+	/* NextBSD (E93): a mode change straight to a new picture, below */
+	if (virtio_gpu_bsd_modeset_keeps_scanout(crtc, crtc->state,
+	    crtc->primary->state))
+		return;
+#endif
 	virtio_gpu_cmd_set_scanout(vgdev, output->index, 0,
 				   crtc->mode.hdisplay,
 				   crtc->mode.vdisplay, 0, 0);
@@ -107,6 +159,17 @@ static void virtio_gpu_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
 
+#ifdef __FreeBSD__
+	/*
+	 * NextBSD (E93): disabled only to change the mode, with the new
+	 * picture in this same commit: see
+	 * virtio_gpu_bsd_modeset_keeps_scanout().
+	 */
+	if (virtio_gpu_bsd_modeset_keeps_scanout(crtc,
+	    drm_atomic_get_new_crtc_state(state, crtc),
+	    drm_atomic_get_new_plane_state(state, crtc->primary)))
+		return;
+#endif
 	virtio_gpu_cmd_set_scanout(vgdev, output->index, 0, 0, 0, 0, 0);
 	virtio_gpu_notify(vgdev);
 }

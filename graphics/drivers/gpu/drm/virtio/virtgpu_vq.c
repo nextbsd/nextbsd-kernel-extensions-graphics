@@ -573,6 +573,16 @@ static void virtio_gpu_bsd_handoff_unref_cb(struct virtio_gpu_device *vgdev,
 	vtgpu_handoff_release(vgdev->vdev->bsddev);
 }
 
+/*
+ * True while the host still scans out base's framebuffer: the device was
+ * handed over running and this driver has not replaced that scanout yet.
+ */
+bool virtio_gpu_bsd_handoff_live(struct virtio_gpu_device *vgdev)
+{
+	return (!vgdev->bsd_handoff_done &&
+		vtgpu_handoff_resource(vgdev->vdev->bsddev) != 0);
+}
+
 void virtio_gpu_bsd_handoff_done(struct virtio_gpu_device *vgdev)
 {
 	struct virtio_gpu_resource_unref *cmd_p;

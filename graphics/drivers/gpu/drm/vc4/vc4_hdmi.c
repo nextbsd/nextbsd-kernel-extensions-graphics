@@ -152,11 +152,15 @@ module_param(force_hotplug, int, 0644);
  */
 MODULE_PARM_DESC(force_hotplug, "Bitfield forcing hotplug detect; bit0 = HDMI0, bit1 = HDMI1");
 
-static bool vc4_hdmi_supports_scrambling(struct vc4_hdmi *vc4_hdmi)
+/*
+ * Whether a scrambled link (above 340 MHz TMDS) can be set up. No lock is
+ * asserted: vc4_hdmi_connector_clock_valid() asks from the mode validation and
+ * atomic check paths, which do not hold vc4_hdmi->mutex.
+ */
+static bool vc4_hdmi_can_scramble(const struct vc4_hdmi *vc4_hdmi)
 {
-	struct drm_display_info *display = &vc4_hdmi->connector.display_info;
-
-	lockdep_assert_held(&vc4_hdmi->mutex);
+	const struct drm_display_info *display =
+		&vc4_hdmi->connector.display_info;
 
 	if (!display->is_hdmi)
 		return false;
@@ -174,7 +178,42 @@ static bool vc4_hdmi_supports_scrambling(struct vc4_hdmi *vc4_hdmi)
 	if (vc4_hdmi->connector.ddc == NULL)
 		return false;
 
-	return true;
+	return vc4_hdmi->scdc_responds;
+}
+
+static bool vc4_hdmi_supports_scrambling(struct vc4_hdmi *vc4_hdmi)
+{
+	lockdep_assert_held(&vc4_hdmi->mutex);
+
+	return vc4_hdmi_can_scramble(vc4_hdmi);
+}
+
+/*
+ * DEVIATION: check that the sink really answers on SCDC, after every EDID read.
+ * An EDID that promises SCDC is no use if the bus transfer fails (it can come
+ * from the firmware instead of the bus), and a mode above 340 MHz would then be
+ * offered, set without an error and show nothing.
+ */
+static void vc4_hdmi_probe_scdc(struct vc4_hdmi *vc4_hdmi)
+{
+	struct drm_connector *connector = &vc4_hdmi->connector;
+	bool responds = false;
+	unsigned int tries;
+	u8 version;
+
+	if (connector->ddc != NULL &&
+	    connector->display_info.hdmi.scdc.supported) {
+		for (tries = 0; tries < 3 && !responds; tries++)
+			responds = drm_scdc_readb(connector->ddc,
+						  SCDC_SINK_VERSION,
+						  &version) == 0;
+		if (!responds)
+			drm_warn_once(connector->dev,
+				      "%s: the EDID announces SCDC but the display does not answer; modes above 340 MHz are off\n",
+				      connector->name);
+	}
+
+	vc4_hdmi->scdc_responds = responds;
 }
 
 static bool vc4_hdmi_mode_needs_scrambling(const struct drm_display_mode *mode,
@@ -566,6 +605,7 @@ static void vc4_hdmi_handle_hotplug(struct vc4_hdmi *vc4_hdmi,
 	}
 
 	drm_edid_connector_update(connector, drm_edid);
+	vc4_hdmi_probe_scdc(vc4_hdmi);
 	cec_s_phys_addr(vc4_hdmi->cec_adap,
 			connector->display_info.source_physical_address, false);
 
@@ -675,6 +715,7 @@ static int vc4_hdmi_connector_get_modes(struct drm_connector *connector)
 
 	drm_edid = vc4_hdmi_read_edid(vc4_hdmi, connector);
 	drm_edid_connector_update(connector, drm_edid);
+	vc4_hdmi_probe_scdc(vc4_hdmi);
 	cec_s_phys_addr(vc4_hdmi->cec_adap,
 			connector->display_info.source_physical_address, false);
 	if (!drm_edid) {
@@ -981,8 +1022,11 @@ static void vc4_hdmi_enable_scrambling(struct drm_encoder *encoder)
 	if (!drm_dev_enter(drm, &idx))
 		return;
 
-	drm_scdc_set_high_tmds_clock_ratio(connector, true);
-	drm_scdc_set_scrambling(connector, true);
+	/* DEVIATION: say so when the sink cannot be told; there is no picture. */
+	if (!drm_scdc_set_high_tmds_clock_ratio(connector, true) ||
+	    !drm_scdc_set_scrambling(connector, true))
+		drm_err(drm, "%s: SCDC write failed, the display will not lock\n",
+			connector->name);
 
 	spin_lock_irqsave(&vc4_hdmi->hw_lock, flags);
 	HDMI_WRITE(HDMI_SCRAMBLER_CTL, HDMI_READ(HDMI_SCRAMBLER_CTL) |
@@ -1941,6 +1985,15 @@ vc4_hdmi_connector_clock_valid(const struct drm_connector *connector,
 		return MODE_CLOCK_HIGH;
 
 	if (!vc4->hvs->vc5_hdmi_enable_hdmi_20 && clock > HDMI_14_MAX_TMDS_CLK)
+		return MODE_CLOCK_HIGH;
+
+	/*
+	 * DEVIATION: above 340 MHz the link must be scrambled. Upstream always
+	 * has a DDC adapter and assumes it can be; here such a mode was
+	 * accepted, driven unscrambled and gave no signal. Refusing the clock
+	 * also makes the HDMI state helper fall back to a lower bpc.
+	 */
+	if (clock > HDMI_14_MAX_TMDS_CLK && !vc4_hdmi_can_scramble(vc4_hdmi))
 		return MODE_CLOCK_HIGH;
 
 	/* 4096x2160@60 is not reliable without overclocking core */

@@ -665,6 +665,14 @@ static int vc4_hdmi_connector_detect_ctx(struct drm_connector *connector,
  * switching to that turned the screen off for 0.7 s. Only while the display
  * the firmware found stays plugged in.
  */
+static u32 vc4_hdmi_mode_sync_low(const struct drm_display_mode *mode)
+{
+	return ((mode->flags & DRM_MODE_FLAG_PVSYNC) ? 0 :
+		VC4_HD_VID_CTL_VSYNC_LOW) |
+	       ((mode->flags & DRM_MODE_FLAG_PHSYNC) ? 0 :
+		VC4_HD_VID_CTL_HSYNC_LOW);
+}
+
 static void vc4_hdmi_prefer_boot_mode(struct vc4_hdmi *vc4_hdmi)
 {
 	struct drm_connector *connector = &vc4_hdmi->connector;
@@ -681,6 +689,7 @@ static void vc4_hdmi_prefer_boot_mode(struct vc4_hdmi *vc4_hdmi)
 		unsigned long long delta = clock > rate ? clock - rate : rate - clock;
 
 		if (delta <= rate / 2000 &&
+		    vc4_hdmi_mode_sync_low(mode) == vc4_hdmi->boot_sync_low &&
 		    vc4_crtc_boot_mode_matches(crtc, encoder, mode)) {
 			boot_mode = mode;
 			break;
@@ -2047,6 +2056,8 @@ static bool vc4_hdmi_encoder_boot_adopt(struct drm_encoder *encoder)
 
 	vc4_hdmi->boot_running = true;
 	vc4_hdmi->boot_tmds_rate = rate;
+	vc4_hdmi->boot_sync_low = vid_ctl &
+	    (VC4_HD_VID_CTL_VSYNC_LOW | VC4_HD_VID_CTL_HSYNC_LOW);
 	drm_info(drm, "[ENCODER:%d:%s] firmware output running: VID_CTL 0x%08x, TMDS %llu Hz, HSM clock %lu Hz (#114)\n",
 	    encoder->base.id, encoder->name, vid_ctl, rate,
 	    clk_get_rate(vc4_hdmi->hsm_clock));
@@ -2075,10 +2086,7 @@ static bool vc4_hdmi_encoder_boot_matches(struct drm_encoder *encoder,
 	mutex_lock(&vc4_hdmi->mutex);
 	rate = vc4_hdmi->variant->phy_get_rate(vc4_hdmi);
 	vid_ctl = HDMI_READ(HDMI_VID_CTL);
-	sync_low = ((mode->flags & DRM_MODE_FLAG_PVSYNC) ? 0 :
-		    VC4_HD_VID_CTL_VSYNC_LOW) |
-		   ((mode->flags & DRM_MODE_FLAG_PHSYNC) ? 0 :
-		    VC4_HD_VID_CTL_HSYNC_LOW);
+	sync_low = vc4_hdmi_mode_sync_low(mode);
 	mutex_unlock(&vc4_hdmi->mutex);
 
 	if (conn_state->hdmi.output_format == HDMI_COLORSPACE_RGB &&

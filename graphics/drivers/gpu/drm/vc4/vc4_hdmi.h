@@ -216,6 +216,13 @@ struct vc4_hdmi {
 	bool packet_ram_enabled;
 
 	/**
+	 * @pixel_clocks_on: The pixel and pixel BVB clocks are running. They
+	 * are turned on once and never off again; see
+	 * vc4_hdmi_encoder_post_crtc_powerdown() (#51).
+	 */
+	bool pixel_clocks_on;
+
+	/**
 	 * @boot_running: The firmware left this output running and the
 	 * driver is taking it over, so starting the display must not reset
 	 * the block, and the first enable must not reprogram the running

@@ -22,6 +22,17 @@ drm_client (all drivers):
   read the hardware state back (their CRTC state is off at the first probe)
   or when the booter's mode is already the preferred one.
 
+i915 (panels):
+- i915 replaces a panel's requested mode with one of its fixed modes, and
+  the only fixed mode was the EDID's. After the hardware readout, the mode
+  the booter left running on a panel becomes one more fixed mode when it
+  has the panel's size but timings no fixed mode has
+  (intel_panel_add_booter_fixed_mode(), from intel_modeset_setup_hw_state()).
+  The preferred fixed mode stays first.
+- intel_panel_fixed_mode() returns a fixed mode with the exact timings
+  asked for before matching by refresh rate: the booter's 60.18 Hz and the
+  EDID's 60.03 Hz both round to 60, and the first would always win.
+
 i915 (Skylake to Comet Lake, eDP on DPLL0):
 - skl_ddi_dp_set_dpll_hw_state() sets DPLL_CTRL1_SSC for eDP when the VBT
   asks for spread spectrum (intel_panel_use_ssc(), the flag i915 already
@@ -250,6 +261,149 @@ index f490b21..ed853b9 100644
  	hw_state->ctrl1 = ctrl1;
  
  	return 0;
+diff --git a/drivers/gpu/drm/i915/display/intel_modeset_setup.c b/drivers/gpu/drm/i915/display/intel_modeset_setup.c
+index 72694dd..a244bad 100644
+--- a/drivers/gpu/drm/i915/display/intel_modeset_setup.c
++++ b/drivers/gpu/drm/i915/display/intel_modeset_setup.c
+@@ -25,6 +25,7 @@
+ #include "intel_dmc.h"
+ #include "intel_fifo_underrun.h"
+ #include "intel_modeset_setup.h"
++#include "intel_panel.h"
+ #include "intel_pch_display.h"
+ #include "intel_pmdemand.h"
+ #include "intel_tc.h"
+@@ -952,6 +953,36 @@ static void intel_early_display_was(struct drm_i915_private *i915)
+ 	}
+ }
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (E93): each panel the booter left running keeps the booter's
++ * timing among its fixed modes (intel_panel_add_booter_fixed_mode()), so
++ * the first commit can fastset instead of turning the panel off and on.
++ */
++static void intel_modeset_add_booter_fixed_modes(struct drm_i915_private *i915)
++{
++	struct drm_connector_list_iter conn_iter;
++	struct intel_connector *connector;
++
++	drm_connector_list_iter_begin(&i915->drm, &conn_iter);
++	for_each_intel_connector_iter(connector, &conn_iter) {
++		struct drm_crtc *crtc;
++		struct intel_crtc_state *crtc_state;
++
++		if (list_empty(&connector->panel.fixed_modes) ||
++		    connector->base.state == NULL ||
++		    (crtc = connector->base.state->crtc) == NULL)
++			continue;
++		crtc_state = to_intel_crtc_state(crtc->state);
++		if (!crtc_state->hw.active)
++			continue;
++		intel_panel_add_booter_fixed_mode(connector,
++						  &crtc_state->hw.adjusted_mode);
++	}
++	drm_connector_list_iter_end(&conn_iter);
++}
++#endif
++
+ void intel_modeset_setup_hw_state(struct drm_i915_private *i915,
+ 				  struct drm_modeset_acquire_ctx *ctx)
+ {
+@@ -1002,6 +1033,10 @@ void intel_modeset_setup_hw_state(struct drm_i915_private *i915,
+ 
+ 	intel_sanitize_all_crtcs(i915, ctx);
+ 
++#ifdef __FreeBSD__
++	intel_modeset_add_booter_fixed_modes(i915);
++#endif
++
+ 	intel_dpll_sanitize_state(i915);
+ 
+ 	intel_wm_get_hw_state(i915);
+diff --git a/drivers/gpu/drm/i915/display/intel_panel.c b/drivers/gpu/drm/i915/display/intel_panel.c
+index 71454dd..de96723 100644
+--- a/drivers/gpu/drm/i915/display/intel_panel.c
++++ b/drivers/gpu/drm/i915/display/intel_panel.c
+@@ -92,6 +92,18 @@ intel_panel_fixed_mode(struct intel_connector *connector,
+ 	const struct drm_display_mode *fixed_mode, *best_mode = NULL;
+ 	int vrefresh = drm_mode_vrefresh(mode);
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (E93): a fixed mode with the exact timings asked for wins.
++	 * Two fixed modes of one panel can round to the same refresh rate
++	 * (the booter's and the EDID's), and the first would always win.
++	 */
++	list_for_each_entry(fixed_mode, &connector->panel.fixed_modes, head)
++		if (drm_mode_match(fixed_mode, mode, DRM_MODE_MATCH_TIMINGS |
++		    DRM_MODE_MATCH_CLOCK | DRM_MODE_MATCH_FLAGS))
++			return fixed_mode;
++#endif
++
+ 	list_for_each_entry(fixed_mode, &connector->panel.fixed_modes, head) {
+ 		int fixed_mode_vrefresh = drm_mode_vrefresh(fixed_mode);
+ 
+@@ -325,6 +337,44 @@ void intel_panel_add_edid_fixed_modes(struct intel_connector *connector,
+ 	intel_panel_destroy_probed_modes(connector);
+ }
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (E93): the mode the booter left running on the panel, read back
++ * from the hardware, becomes one more fixed mode when it has the panel's
++ * size but timings no fixed mode has (a GOP that drives the panel from
++ * the VBT's timing rather than the EDID's). The panel's own modes keep
++ * their order, so the preferred fixed mode does not change; this only lets
++ * the first commit ask for the booter's timing and keep the pipe running.
++ */
++void intel_panel_add_booter_fixed_mode(struct intel_connector *connector,
++				       const struct drm_display_mode *mode)
++{
++	struct drm_i915_private *i915 = to_i915(connector->base.dev);
++	const struct drm_display_mode *preferred, *fixed_mode;
++	struct drm_display_mode *booter;
++
++	preferred = intel_panel_preferred_fixed_mode(connector);
++	if (!preferred || !is_alt_fixed_mode(mode, preferred))
++		return;
++	list_for_each_entry(fixed_mode, &connector->panel.fixed_modes, head)
++		if (drm_mode_match(fixed_mode, mode, DRM_MODE_MATCH_TIMINGS |
++		    DRM_MODE_MATCH_CLOCK | DRM_MODE_MATCH_FLAGS))
++			return;
++
++	booter = drm_mode_duplicate(&i915->drm, mode);
++	if (!booter)
++		return;
++	booter->type = DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
++	booter->width_mm = preferred->width_mm;
++	booter->height_mm = preferred->height_mm;
++	drm_mode_set_name(booter);
++	drm_dbg_kms(&i915->drm, "[CONNECTOR:%d:%s] using booter fixed mode: "
++		    DRM_MODE_FMT "\n", connector->base.base.id,
++		    connector->base.name, DRM_MODE_ARG(booter));
++	list_add_tail(&booter->head, &connector->panel.fixed_modes);
++}
++#endif
++
+ static void intel_panel_add_fixed_mode(struct intel_connector *connector,
+ 				       struct drm_display_mode *fixed_mode,
+ 				       const char *type)
+diff --git a/drivers/gpu/drm/i915/display/intel_panel.h b/drivers/gpu/drm/i915/display/intel_panel.h
+index 15a8c89..526eaea 100644
+--- a/drivers/gpu/drm/i915/display/intel_panel.h
++++ b/drivers/gpu/drm/i915/display/intel_panel.h
+@@ -26,6 +26,10 @@ void intel_panel_fini(struct intel_connector *connector);
+ enum drm_connector_status
+ intel_panel_detect(struct drm_connector *connector, bool force);
+ bool intel_panel_use_ssc(struct drm_i915_private *i915);
++#ifdef __FreeBSD__
++void intel_panel_add_booter_fixed_mode(struct intel_connector *connector,
++				       const struct drm_display_mode *mode);
++#endif
+ const struct drm_display_mode *
+ intel_panel_preferred_fixed_mode(struct intel_connector *connector);
+ const struct drm_display_mode *
 diff --git a/include/drm/drm_client.h b/include/drm/drm_client.h
 index 04342f1..3d89ad6 100644
 --- a/include/drm/drm_client.h

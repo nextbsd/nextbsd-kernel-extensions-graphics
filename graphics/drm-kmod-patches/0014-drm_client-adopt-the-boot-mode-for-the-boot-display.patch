@@ -1,0 +1,307 @@
+drm_client: the driver of the boot display keeps the boot mode
+
+Patch 0013 added the shared hook (drm_client_adopt_boot_mode()) and
+VirtIOGraphics opted in. This brings every other display driver in, with
+one call each:
+
+- drm_client_adopt_boot_console(dev): the one-call form. It reads the
+  platform expert's console size (drm_client_boot_console_mode()) and
+  adopts it. A driver calls it once it knows it drives the display the
+  booter set up, before its fbdev setup. On a text boot it does nothing.
+- drm_client_adopt_boot_console_pci(dev, pdev): the same, but only when
+  one of the device's memory BARs holds the framebuffer vt(4) is drawing
+  on, in graphics mode (vt_main_vd_within()). That BAR maps the booter's
+  scanout, so the device is the boot display. A second GPU never matches,
+  so it keeps upstream's choice.
+- register_fictitious_range() runs the same check on the aperture it is
+  given, as a backstop for drivers that register theirs before their
+  fbdev setup. Checked before the freeze, which hides the boot
+  framebuffer.
+
+Callers in drm-kmod:
+
+- i915: intel_fbdev_init_bios() succeeding means the BIOS framebuffer is
+  i915's, so this GPU is showing the booter's picture; it adopts there,
+  before drm_client_init(). i915 reads the hardware state out and fastsets
+  when the mode matches, so with the booter's mode kept, the first fbdev
+  commit changes nothing on screen.
+- amdgpu: in amdgpu_pci_probe(), before amdgpu_driver_load_kms(), while
+  the BARs still hold the boot framebuffer (amdgpu_device_init() can
+  resize and move the VRAM BAR).
+- radeon: in radeon_fbdev_setup(), before drm_client_init(); radeon
+  registers its aperture only when the fbdev buffer is created, which is
+  after the modes are picked.
+
+amdgpu and radeon don't read the hardware state out, so their first commit
+is still a full modeset; with this it is a modeset to the same mode.
+
+The selection itself is 0013's: all or nothing across enabled connectors,
+never a mode the connector doesn't list. Drivers vendored in
+nextbsd-kernel-extensions-graphics (vc4, bochs, vmwgfx, vboxvideo) and
+nvidia-drm call these helpers from their own probe paths.
+
+Refs nextbsd/nextbsd#1068, nextbsd/nextbsd#1070, nextbsd/nextbsd#1069,
+nextbsd/nextbsd#1071, nextbsd/nextbsd#1072.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index ed96ebd..d2efded 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -22,6 +22,7 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include <drm/drm_client.h>
+ #include <drm/amdgpu_drm.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_ttm.h>
+@@ -2383,6 +2384,16 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
+ 
+ 	pci_set_drvdata(pdev, ddev);
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (E93): adopt the boot mode while the BARs still hold the
++	 * boot framebuffer. amdgpu_device_init() can resize the VRAM BAR,
++	 * which moves it, so the check at register_fictitious_range() may no
++	 * longer see the efifb scanout inside it.
++	 */
++	(void)drm_client_adopt_boot_console_pci(ddev, pdev);
++#endif
++
+ 	amdgpu_init_debug_options(adev);
+ 
+ 	ret = amdgpu_driver_load_kms(adev, flags);
+diff --git a/drivers/gpu/drm/drm_client_modeset.c b/drivers/gpu/drm/drm_client_modeset.c
+index e8ba75c..55b5b14 100644
+--- a/drivers/gpu/drm/drm_client_modeset.c
++++ b/drivers/gpu/drm/drm_client_modeset.c
+@@ -200,6 +200,37 @@ drm_client_adopt_boot_mode(struct drm_device *dev, unsigned int width,
+ }
+ EXPORT_SYMBOL(drm_client_adopt_boot_mode);
+ 
++/**
++ * drm_client_adopt_boot_console - keep the console's boot mode
++ * @dev: DRM device that took over the boot display
++ *
++ * The one-call form for drivers: drm_client_adopt_boot_mode() with the size
++ * the platform expert's console reports (drm_client_boot_console_mode()).
++ * A driver calls it once it knows it is driving the display the booter set
++ * up -- i915 reusing the BIOS framebuffer, a driver with a single display
++ * controller on a graphics boot -- before its fbdev setup. The aperture
++ * check in register_fictitious_range() calls it for drivers whose BAR holds
++ * the boot framebuffer. On a text boot it does nothing.
++ *
++ * Returns 0 when the mode is recorded, -ENODEV on a text boot or with no
++ * console size, else as drm_client_adopt_boot_mode().
++ */
++int
++drm_client_adopt_boot_console(struct drm_device *dev)
++{
++	unsigned int width, height;
++	int error;
++
++	if (!drm_client_boot_console_mode(&width, &height))
++		return (-ENODEV);
++	error = drm_client_adopt_boot_mode(dev, width, height);
++	if (error != 0 && error != -ENODEV)
++		drm_info(dev, "can't keep the boot mode %ux%u (%d)\n", width,
++		    height, error);
++	return (error);
++}
++EXPORT_SYMBOL(drm_client_adopt_boot_console);
++
+ static bool
+ drm_client_boot_mode_lookup(struct drm_device *dev, unsigned int *width,
+     unsigned int *height)
+diff --git a/drivers/gpu/drm/drm_os_freebsd.c b/drivers/gpu/drm/drm_os_freebsd.c
+index 7e4e91c..0a9d700 100644
+--- a/drivers/gpu/drm/drm_os_freebsd.c
++++ b/drivers/gpu/drm/drm_os_freebsd.c
+@@ -8,6 +8,7 @@ __FBSDID("$FreeBSD$");
+ #include <drm/drm_print.h>
+ #include <drm/drm_fb_helper.h>
+ #include <drm/drm_os_freebsd.h>
++#include <drm/drm_client.h>
+ 
+ #include <sys/types.h>
+ #include <sys/bus.h>
+@@ -23,6 +24,7 @@ __FBSDID("$FreeBSD$");
+ 
+ #include <linux/cdev.h>
+ #include <linux/fb.h>
++#include <linux/pci.h>
+ #undef fb_info
+ #undef cdev
+ 
+@@ -88,6 +90,16 @@ __register_fictitious_range(struct drm_device *ddev, vm_paddr_t base,
+ 	MPASS(base != 0);
+ 	MPASS(size != 0);
+ 
++	/*
++	 * NextBSD (E93): the device whose aperture holds the framebuffer on
++	 * screen took over the boot display, so its in-kernel clients keep
++	 * the booter's mode (drm_client_adopt_boot_console()). Checked before
++	 * the freeze, which is what would hide the boot framebuffer. Does
++	 * nothing on a text boot.
++	 */
++	if (vt_main_vd_within(base, size))
++		(void)drm_client_adopt_boot_console(ddev);
++
+ 	if (freeze) {
+ 		ap = alloc_apertures(1);
+ 		ap->ranges[0].base = base;
+@@ -110,6 +122,38 @@ __register_fictitious_range(struct drm_device *ddev, vm_paddr_t base,
+ 	return (ret);
+ }
+ 
++/**
++ * drm_client_adopt_boot_console_pci - keep the boot mode if this is the boot display
++ * @dev: DRM device
++ * @pdev: its PCI device
++ *
++ * NextBSD (E93): for PCI drivers that don't register their apertures with
++ * register_fictitious_range() (bochs, vmwgfx, nvidia-drm). When one of
++ * @pdev's memory BARs holds the framebuffer vt(4) draws on, in graphics
++ * mode, @pdev is the boot display and @dev adopts the console's mode
++ * (drm_client_adopt_boot_console()). Call it before the fbdev setup. A GPU
++ * that isn't showing the booter's picture, or a text boot, records nothing.
++ *
++ * Returns 0 when the mode is recorded, else -ENODEV or as
++ * drm_client_adopt_boot_console().
++ */
++int
++drm_client_adopt_boot_console_pci(struct drm_device *dev, struct pci_dev *pdev)
++{
++	int bar;
++
++	for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
++		if (!(pci_resource_flags(pdev, bar) & IORESOURCE_MEM) ||
++		    pci_resource_len(pdev, bar) == 0)
++			continue;
++		if (vt_main_vd_within(pci_resource_start(pdev, bar),
++		    pci_resource_len(pdev, bar)))
++			return (drm_client_adopt_boot_console(dev));
++	}
++	return (-ENODEV);
++}
++EXPORT_SYMBOL(drm_client_adopt_boot_console_pci);
++
+ int
+ register_fictitious_range(struct drm_device *ddev, vm_paddr_t base, size_t size)
+ {
+diff --git a/drivers/gpu/drm/drm_os_freebsd.h b/drivers/gpu/drm/drm_os_freebsd.h
+index f2b97a2..6cb606d 100644
+--- a/drivers/gpu/drm/drm_os_freebsd.h
++++ b/drivers/gpu/drm/drm_os_freebsd.h
+@@ -38,6 +38,7 @@ void cancel_reset_debug_log(void);
+ void vt_freeze_main_vd(struct apertures_struct *a);
+ void vt_unfreeze_main_vd(void);
+ bool vt_main_vd_keeps_scanout(vm_paddr_t base);
++bool vt_main_vd_within(vm_paddr_t base, size_t size);
+ 
+ struct drm_device;
+ int register_fictitious_range(struct drm_device *ddev, vm_paddr_t start, vm_paddr_t end);
+diff --git a/drivers/gpu/drm/i915/display/intel_fbdev.c b/drivers/gpu/drm/i915/display/intel_fbdev.c
+index e21e164..fef3dee 100644
+--- a/drivers/gpu/drm/i915/display/intel_fbdev.c
++++ b/drivers/gpu/drm/i915/display/intel_fbdev.c
+@@ -37,6 +37,7 @@
+ #include <linux/tty.h>
+ #include <linux/vga_switcheroo.h>
+ 
++#include <drm/drm_client.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_crtc_helper.h>
+ #include <drm/drm_fb_helper.h>
+@@ -697,9 +698,16 @@ void intel_fbdev_setup(struct drm_i915_private *i915)
+ 	i915->display.fbdev.fbdev = ifbdev;
+ 	INIT_WORK(&i915->display.fbdev.suspend_work, intel_fbdev_suspend_worker);
+ 	mutex_init(&ifbdev->hpd_lock);
+-	if (intel_fbdev_init_bios(dev, ifbdev))
++	if (intel_fbdev_init_bios(dev, ifbdev)) {
+ 		ifbdev->helper.preferred_bpp = ifbdev->preferred_bpp;
+-	else
++#ifdef __FreeBSD__
++		/*
++		 * NextBSD (E93): the BIOS framebuffer is ours, so this GPU
++		 * is showing the booter's picture; fbdev keeps its mode.
++		 */
++		(void)drm_client_adopt_boot_console(dev);
++#endif
++	} else
+ 		ifbdev->preferred_bpp = ifbdev->helper.preferred_bpp;
+ 
+ 	ret = drm_client_init(dev, &ifbdev->helper.client, "intel-fbdev",
+diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
+index 22a5135..bbcc2cf 100644
+--- a/drivers/gpu/drm/linux_fb.c
++++ b/drivers/gpu/drm/linux_fb.c
+@@ -237,6 +237,23 @@ vt_freeze_main_vd(struct apertures_struct *a)
+  * through the driver's init; no freeze is needed. Text mode keeps the
+  * freeze, so -v boots are unchanged.
+  */
++/*
++ * NextBSD (E93): true when [base, base + size) holds the framebuffer vt(4)
++ * draws on and the console is in graphics mode: the device that owns that
++ * range is the one showing the booter's picture (its BAR maps the efifb
++ * scanout), so it is the boot display. Used to adopt the boot mode for
++ * drivers with no hardware state readout (amdgpu).
++ */
++bool
++vt_main_vd_within(vm_paddr_t base, size_t size)
++{
++	struct fb_info *fb;
++
++	fb = vt_main_vd_fb();
++	return (fb != NULL && fb->fb_pbase != 0 && fb->fb_pbase >= base &&
++	    fb->fb_pbase - base < size && pe_console_graphics());
++}
++
+ bool
+ vt_main_vd_keeps_scanout(vm_paddr_t base)
+ {
+diff --git a/drivers/gpu/drm/radeon/radeon_fbdev.c b/drivers/gpu/drm/radeon/radeon_fbdev.c
+index d722e42..56a9622 100644
+--- a/drivers/gpu/drm/radeon/radeon_fbdev.c
++++ b/drivers/gpu/drm/radeon/radeon_fbdev.c
+@@ -29,6 +29,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/vga_switcheroo.h>
+ 
++#include <drm/drm_client.h>
+ #include <drm/drm_crtc_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fb_helper.h>
+@@ -390,6 +391,16 @@ void radeon_fbdev_setup(struct radeon_device *rdev)
+ 	else if (ASIC_IS_RN50(rdev) || rdev->mc.real_vram_size <= (32 * 1024 * 1024))
+ 		bpp_sel = 16;
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (E93): radeon registers its aperture only when the fbdev
++	 * buffer is created, after the modes are picked, so the automatic
++	 * check in register_fictitious_range() is too late here. Adopt the
++	 * boot mode now if this GPU is the boot display.
++	 */
++	(void)drm_client_adopt_boot_console_pci(rdev_to_drm(rdev), rdev->pdev);
++#endif
++
+ 	fb_helper = kzalloc(sizeof(*fb_helper), GFP_KERNEL);
+ 	if (!fb_helper)
+ 		return;
+diff --git a/include/drm/drm_client.h b/include/drm/drm_client.h
+index e7e02de..04342f1 100644
+--- a/include/drm/drm_client.h
++++ b/include/drm/drm_client.h
+@@ -191,6 +191,10 @@ int drm_client_modeset_dpms(struct drm_client_dev *client, int mode);
+ bool drm_client_boot_console_mode(unsigned int *width, unsigned int *height);
+ int drm_client_adopt_boot_mode(struct drm_device *dev, unsigned int width,
+ 			       unsigned int height);
++int drm_client_adopt_boot_console(struct drm_device *dev);
++struct pci_dev;
++int drm_client_adopt_boot_console_pci(struct drm_device *dev,
++				      struct pci_dev *pdev);
+ #endif
+ 
+ /**

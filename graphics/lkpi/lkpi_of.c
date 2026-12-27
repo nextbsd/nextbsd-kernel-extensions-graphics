@@ -46,9 +46,15 @@
 #include <linux/errno.h>
 
 #ifdef FDT
+#include <linux/i2c.h>
+#include <linux/kobject.h>
+
+#include <dev/iicbus/iiconf.h>
 #include <dev/ofw/openfirm.h>
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
+
+#include "iicbus_if.h"
 #endif
 
 /*
@@ -624,31 +630,139 @@ of_property_match_string(const struct device_node *np, const char *propname,
 /*
  * of_find_i2c_adapter_by_node() -- the I2C adapter behind a device-tree node.
  *
- * Returns NULL, and that is a REAL LIMITATION rather than a stub standing in
- * for something easy.
+ * vc4_hdmi reads EDID and does the SCDC handshake over DDC, an I2C bus. On
+ * bcm2712 the node is ddc0/ddc1 at 0x7d508200, compatible "brcm,brcmstb-i2c",
+ * driven by brcmstb_iic. FreeBSD's I2C stack and Linux's i2c_adapter are two
+ * different things, so this wraps the controller in an adapter whose
+ * master_xfer hands the messages to the controller's iicbus_transfer method.
  *
- * vc4_hdmi uses this for DDC, the I2C channel EDID is read over. On bcm2712
- * the node is ddc0/ddc1 at 0x7d508200, compatible "brcm,brcmstb-i2c" -- a
- * Broadcom STB controller, not the bcm2835 BSC that FreeBSD has a driver for.
- * There is no FreeBSD driver for it: the tree carries the device-tree binding
- * document and nothing else.
+ * The controller is called directly, not through the iicbus child it adds:
+ * that child attaches in the default newbus pass, after vc4_hdmi has bound
+ * (BUS_PASS_SUPPORTDEV), and the bridge must work at bind time. The
+ * controller serializes whole transfers itself.
  *
- * So vc4_hdmi_bind() takes its -EPROBE_DEFER path and HDMI does not come up.
- * Writing a brcmstb-i2c driver, or teaching vc4_hdmi to take EDID from the
- * firmware the way vc4_firmware_kms does, is a prerequisite for a picture --
- * and it is why firmware KMS works today without any of this: the firmware
- * reads EDID itself and vc4_firmware_kms never touches DDC.
+ * NULL means no such controller has attached (yet); vc4_hdmi then falls back
+ * to the firmware's EDID and has no SCDC.
  *
- * Returning NULL rather than a fake adapter is deliberate. vc4_hdmi checks the
- * result and defers cleanly; a non-NULL adapter that cannot transfer would
- * fail later, further from the cause, as a display with no modes.
+ * The adapter is created once per controller and lives until the kext
+ * unloads; the reference every caller takes is the usual get_device()/
+ * put_device() pair, and the one the adapter holds on itself is never
+ * dropped.
  */
+#ifdef FDT
+MALLOC_DEFINE(M_LKPI_DDC, "lkpi_ddc", "LinuxKPI DDC I2C adapters");
+
+struct lkpi_ddc {
+	TAILQ_ENTRY(lkpi_ddc)	link;
+	phandle_t		node;
+	device_t		controller;
+	struct i2c_adapter	adapter;
+	struct i2c_algorithm	algo;
+};
+
+static TAILQ_HEAD(, lkpi_ddc) lkpi_ddc_list =
+    TAILQ_HEAD_INITIALIZER(lkpi_ddc_list);
+static struct mtx lkpi_ddc_mtx;
+MTX_SYSINIT(lkpi_ddc_mtx, &lkpi_ddc_mtx, "lkpi ddc", MTX_DEF);
+
+static void
+lkpi_ddc_release(struct kobject *kobj __unused)
+{
+
+	/* Never reached: the adapter keeps its own reference for good. */
+}
+
+static const struct kobj_type lkpi_ddc_ktype = {
+	.release = lkpi_ddc_release,
+};
+
+static int
+lkpi_ddc_master_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs,
+    int num)
+{
+	struct lkpi_ddc *ddc;
+	struct iic_msg *bsd;
+	int i, error;
+
+	ddc = container_of(adapter, struct lkpi_ddc, adapter);
+	bsd = malloc(sizeof(*bsd) * num, M_LKPI_DDC, M_WAITOK | M_ZERO);
+	for (i = 0; i < num; i++) {
+		bsd[i].slave = msgs[i].addr << 1;
+		bsd[i].len = msgs[i].len;
+		bsd[i].buf = msgs[i].buf;
+		if ((msgs[i].flags & I2C_M_RD) != 0)
+			bsd[i].flags |= IIC_M_RD;
+		if ((msgs[i].flags & I2C_M_NOSTART) != 0)
+			bsd[i].flags |= IIC_M_NOSTART;
+	}
+	error = iic2errno(IICBUS_TRANSFER(ddc->controller, bsd, num));
+	free(bsd, M_LKPI_DDC);
+
+	return (error != 0 ? -error : num);
+}
+
+static uint32_t
+lkpi_ddc_functionality(struct i2c_adapter *adapter __unused)
+{
+
+	return (I2C_FUNC_I2C);
+}
+
+struct i2c_adapter *
+of_find_i2c_adapter_by_node(struct device_node *np)
+{
+	struct lkpi_ddc *ddc;
+	devclass_t dc;
+	device_t dev;
+	int unit;
+
+	if (np == NULL)
+		return (NULL);
+
+	mtx_lock(&lkpi_ddc_mtx);
+	TAILQ_FOREACH(ddc, &lkpi_ddc_list, link) {
+		if (ddc->node == (phandle_t)np->node)
+			goto found;
+	}
+
+	dev = NULL;
+	dc = devclass_find("iichb");
+	for (unit = 0; dc != NULL && unit < devclass_get_maxunit(dc); unit++) {
+		dev = devclass_get_device(dc, unit);
+		if (dev != NULL && device_is_attached(dev) &&
+		    ofw_bus_get_node(dev) == (phandle_t)np->node)
+			break;
+		dev = NULL;
+	}
+	if (dev == NULL) {
+		mtx_unlock(&lkpi_ddc_mtx);
+		return (NULL);
+	}
+
+	ddc = malloc(sizeof(*ddc), M_LKPI_DDC, M_WAITOK | M_ZERO);
+	ddc->node = np->node;
+	ddc->controller = dev;
+	ddc->algo.master_xfer = lkpi_ddc_master_xfer;
+	ddc->algo.functionality = lkpi_ddc_functionality;
+	ddc->adapter.algo = &ddc->algo;
+	snprintf(ddc->adapter.name, sizeof(ddc->adapter.name), "%s DDC",
+	    device_get_nameunit(dev));
+	kobject_init(&ddc->adapter.dev.kobj, &lkpi_ddc_ktype);
+	TAILQ_INSERT_TAIL(&lkpi_ddc_list, ddc, link);
+found:
+	get_device(&ddc->adapter.dev);
+	mtx_unlock(&lkpi_ddc_mtx);
+
+	return (&ddc->adapter);
+}
+#else
 struct i2c_adapter *
 of_find_i2c_adapter_by_node(struct device_node *np __unused)
 {
 
 	return (NULL);
 }
+#endif
 
 bool
 of_property_read_bool(const struct device_node *np, const char *name)

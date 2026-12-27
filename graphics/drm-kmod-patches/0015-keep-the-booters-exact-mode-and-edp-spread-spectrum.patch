@@ -1,0 +1,265 @@
+Keep the booter's exact mode, and eDP spread spectrum on Skylake (E93)
+
+Patches 0013 and 0014 keep the boot console's size at the takeover, but
+the first fbdev commit still took the connector's preferred mode of that
+size. On a ThinkPad T460s (Skylake, eDP) the GOP drives the panel from the
+VBT's timing (150.175 MHz) while the EDID's preferred 1920x1080 is
+149.8 MHz, and the GOP turns spread spectrum on for DPLL0. i915's fastset
+check then fails on the clock, the DP M/N values and the DPLL state, so it
+runs a full modeset: the backlight goes off for about a second at the
+takeover.
+
+drm_client (all drivers):
+- The first fbdev probe reads the mode the booter left on the connector's
+  pipe from the CRTC state (still the hardware readout, before any commit)
+  when it is the adopted size, and records it once per device.
+- drm_client_boot_mode_probed() keeps that mode in the connector's mode
+  list as the only preferred mode: the same entry when the list has those
+  exact timings, else a copy. The probe helper calls it after each probe,
+  so the display server also finds it and picks the timing on screen.
+  This is what the firmware-mode-preferred approach in vc4 does, for every
+  driver that adopts the boot mode. Nothing changes for drivers that do not
+  read the hardware state back (their CRTC state is off at the first probe)
+  or when the booter's mode is already the preferred one.
+
+i915 (Skylake to Comet Lake, eDP on DPLL0):
+- skl_ddi_dp_set_dpll_hw_state() sets DPLL_CTRL1_SSC for eDP when the VBT
+  asks for spread spectrum (intel_panel_use_ssc(), the flag i915 already
+  takes from the VBT for older platforms), as the GOP did.
+- skl_dpll0_update() no longer treats SSC on DPLL0 as a broken setup.
+
+diff --git a/drivers/gpu/drm/drm_client_modeset.c b/drivers/gpu/drm/drm_client_modeset.c
+index 55b5b14..4418d5a 100644
+--- a/drivers/gpu/drm/drm_client_modeset.c
++++ b/drivers/gpu/drm/drm_client_modeset.c
+@@ -73,6 +73,16 @@ struct drm_client_boot_mode {
+ 	struct drm_device	*dev;
+ 	unsigned int		 width;
+ 	unsigned int		 height;
++	/*
++	 * The mode the booter left running, read back from the hardware at
++	 * the takeover, and the connector it drives. Kept in that
++	 * connector's mode list as the preferred mode, so fbdev and the
++	 * display server both pick the timing already on screen and the
++	 * driver can keep the pipe running.
++	 */
++	struct drm_display_mode	*running;
++	int			 running_connector;
++	bool			 running_read;
+ };
+ 
+ static LIST_HEAD(drm_client_boot_modes);
+@@ -144,6 +154,8 @@ drm_client_boot_mode_release(struct drm_device *dev, void *arg)
+ 	mutex_lock(&drm_client_boot_modes_lock);
+ 	list_del(&bm->head);
+ 	mutex_unlock(&drm_client_boot_modes_lock);
++	if (bm->running != NULL)
++		drm_mode_destroy(dev, bm->running);
+ 	kfree(bm);
+ }
+ 
+@@ -251,6 +263,98 @@ drm_client_boot_mode_lookup(struct drm_device *dev, unsigned int *width,
+ 	return (found);
+ }
+ 
++/*
++ * Put the booter's running mode in the connector's mode list as the only
++ * preferred mode: the same entry when the list has those exact timings,
++ * else a copy. Returns the number of modes added (0 or 1). Called with
++ * mode_config.mutex held, from the probe helper after each probe (a
++ * probe drops modes it did not report) and from the first fbdev probe.
++ */
++int
++drm_client_boot_mode_probed(struct drm_connector *connector)
++{
++	struct drm_device *dev = connector->dev;
++	struct drm_client_boot_mode *bm;
++	struct drm_display_mode *mode, *keep = NULL;
++	int added = 0;
++
++	if (connector->status != connector_status_connected)
++		return (0);
++	mutex_lock(&drm_client_boot_modes_lock);
++	list_for_each_entry(bm, &drm_client_boot_modes, head) {
++		if (bm->dev != dev || bm->running == NULL ||
++		    bm->running_connector != connector->base.id)
++			continue;
++		list_for_each_entry(mode, &connector->modes, head) {
++			if (drm_mode_equal(mode, bm->running)) {
++				keep = mode;
++				break;
++			}
++		}
++		if (keep == NULL) {
++			keep = drm_mode_duplicate(dev, bm->running);
++			if (keep == NULL)
++				break;
++			keep->type = DRM_MODE_TYPE_DRIVER;
++			keep->status = MODE_OK;
++			list_add_tail(&keep->head, &connector->modes);
++			added = 1;
++		}
++		list_for_each_entry(mode, &connector->modes, head)
++			mode->type &= ~DRM_MODE_TYPE_PREFERRED;
++		keep->type |= DRM_MODE_TYPE_PREFERRED;
++		break;
++	}
++	mutex_unlock(&drm_client_boot_modes_lock);
++	return (added);
++}
++EXPORT_SYMBOL(drm_client_boot_mode_probed);
++
++/*
++ * Record, once per device, the mode the booter left on the connector's
++ * pipe when it is the adopted size: the first fbdev probe runs before any
++ * commit, so the CRTC state is still the hardware readout.
++ */
++static void
++drm_client_boot_mode_read(struct drm_connector *connector, unsigned int width,
++    unsigned int height)
++{
++	struct drm_device *dev = connector->dev;
++	struct drm_client_boot_mode *bm;
++	struct drm_crtc_state *cs;
++	bool added = false;
++
++	if (!drm_drv_uses_atomic_modeset(dev) || connector->state == NULL ||
++	    connector->state->crtc == NULL)
++		return;
++	cs = connector->state->crtc->state;
++	mutex_lock(&drm_client_boot_modes_lock);
++	list_for_each_entry(bm, &drm_client_boot_modes, head) {
++		if (bm->dev != dev)
++			continue;
++		if (bm->running_read)
++			break;
++		bm->running_read = true;
++		if (cs == NULL || !cs->enable || !cs->active ||
++		    cs->mode.hdisplay != width || cs->mode.vdisplay != height ||
++		    (cs->mode.flags & DRM_MODE_FLAG_INTERLACE))
++			break;
++		bm->running = drm_mode_duplicate(dev, &cs->mode);
++		if (bm->running == NULL)
++			break;
++		bm->running_connector = connector->base.id;
++		added = true;
++		break;
++	}
++	mutex_unlock(&drm_client_boot_modes_lock);
++	if (added) {
++		drm_dbg_kms(dev, "[CONNECTOR:%d:%s] booter's mode "
++		    DRM_MODE_FMT "\n", connector->base.id, connector->name,
++		    DRM_MODE_ARG(&cs->mode));
++		drm_client_boot_mode_probed(connector);
++	}
++}
++
+ static struct drm_display_mode *
+ drm_connector_boot_mode(struct drm_connector *connector, unsigned int width,
+     unsigned int height)
+@@ -298,6 +402,7 @@ drm_client_keep_boot_mode(struct drm_device *dev,
+ 			continue;
+ 		if (connectors[i]->has_tile)
+ 			goto out;
++		drm_client_boot_mode_read(connectors[i], bw, bh);
+ 		keep[i] = drm_connector_boot_mode(connectors[i], bw, bh);
+ 		if (keep[i] == NULL) {
+ 			drm_dbg_kms(dev, "[CONNECTOR:%d:%s] no %ux%u mode; "
+diff --git a/drivers/gpu/drm/drm_probe_helper.c b/drivers/gpu/drm/drm_probe_helper.c
+index 2779108..d9fe412 100644
+--- a/drivers/gpu/drm/drm_probe_helper.c
++++ b/drivers/gpu/drm/drm_probe_helper.c
+@@ -691,6 +691,14 @@ retry:
+ 		drm_mode_prune_invalid(dev, &connector->modes, true);
+ 	}
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (E93): the booter's running mode stays in the list as the
++	 * preferred mode, so the display server keeps the timing on screen.
++	 */
++	count += drm_client_boot_mode_probed(connector);
++#endif
++
+ exit:
+ 	drm_modeset_drop_locks(&ctx);
+ 	drm_modeset_acquire_fini(&ctx);
+diff --git a/drivers/gpu/drm/i915/display/intel_cdclk.c b/drivers/gpu/drm/i915/display/intel_cdclk.c
+index aa3ba66..3b3eaf9 100644
+--- a/drivers/gpu/drm/i915/display/intel_cdclk.c
++++ b/drivers/gpu/drm/i915/display/intel_cdclk.c
+@@ -921,7 +921,7 @@ static u8 skl_calc_voltage_level(int cdclk)
+ static void skl_dpll0_update(struct drm_i915_private *dev_priv,
+ 			     struct intel_cdclk_config *cdclk_config)
+ {
+-	u32 val;
++	u32 val, mask;
+ 
+ 	cdclk_config->ref = 24000;
+ 	cdclk_config->vco = 0;
+@@ -935,11 +935,17 @@ static void skl_dpll0_update(struct drm_i915_private *dev_priv,
+ 
+ 	val = intel_de_read(dev_priv, DPLL_CTRL1);
+ 
++	/*
++	 * NextBSD (E93): DPLL0 drives an eDP panel with spread spectrum when
++	 * the VBT asks for it (skl_ddi_dp_set_dpll_hw_state()), so SSC is
++	 * not a sign of a broken setup.
++	 */
++	mask = DPLL_CTRL1_HDMI_MODE(SKL_DPLL0) | DPLL_CTRL1_OVERRIDE(SKL_DPLL0);
++#ifndef __FreeBSD__
++	mask |= DPLL_CTRL1_SSC(SKL_DPLL0);
++#endif
+ 	if (drm_WARN_ON(&dev_priv->drm,
+-			(val & (DPLL_CTRL1_HDMI_MODE(SKL_DPLL0) |
+-				DPLL_CTRL1_SSC(SKL_DPLL0) |
+-				DPLL_CTRL1_OVERRIDE(SKL_DPLL0))) !=
+-			DPLL_CTRL1_OVERRIDE(SKL_DPLL0)))
++			(val & mask) != DPLL_CTRL1_OVERRIDE(SKL_DPLL0)))
+ 		return;
+ 
+ 	switch (val & DPLL_CTRL1_LINK_RATE_MASK(SKL_DPLL0)) {
+diff --git a/drivers/gpu/drm/i915/display/intel_dpll_mgr.c b/drivers/gpu/drm/i915/display/intel_dpll_mgr.c
+index f490b21..ed853b9 100644
+--- a/drivers/gpu/drm/i915/display/intel_dpll_mgr.c
++++ b/drivers/gpu/drm/i915/display/intel_dpll_mgr.c
+@@ -35,6 +35,7 @@
+ #include "intel_dpll_mgr.h"
+ #include "intel_hti.h"
+ #include "intel_mg_phy_regs.h"
++#include "intel_panel.h"
+ #include "intel_pch_refclk.h"
+ #include "intel_tc.h"
+ 
+@@ -1872,6 +1873,18 @@ skl_ddi_dp_set_dpll_hw_state(struct intel_crtc_state *crtc_state)
+ 		break;
+ 	}
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (E93): eDP runs with spread spectrum when the VBT asks for
++	 * it, as the GOP set the panel up. Without it the first commit sees
++	 * a DPLL0 that differs from the hardware and turns the panel off and
++	 * on again at the takeover.
++	 */
++	if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_EDP) &&
++	    intel_panel_use_ssc(to_i915(crtc_state->uapi.crtc->dev)))
++		ctrl1 |= DPLL_CTRL1_SSC(0);
++#endif
++
+ 	hw_state->ctrl1 = ctrl1;
+ 
+ 	return 0;
+diff --git a/include/drm/drm_client.h b/include/drm/drm_client.h
+index 04342f1..3d89ad6 100644
+--- a/include/drm/drm_client.h
++++ b/include/drm/drm_client.h
+@@ -195,6 +195,8 @@ int drm_client_adopt_boot_console(struct drm_device *dev);
+ struct pci_dev;
+ int drm_client_adopt_boot_console_pci(struct drm_device *dev,
+ 				      struct pci_dev *pdev);
++struct drm_connector;
++int drm_client_boot_mode_probed(struct drm_connector *connector);
+ #endif
+ 
+ /**

@@ -233,6 +233,15 @@ struct vc4_hdmi {
 	unsigned long long boot_tmds_rate;
 
 	/**
+	 * @boot_sync_low: The sync polarities the firmware ran this output
+	 * with when the driver took it over, as HDMI_VID_CTL's HSYNC_LOW and
+	 * VSYNC_LOW bits. A display can list the same timings with both
+	 * polarities; vc4_hdmi_prefer_boot_mode() picks the one that runs
+	 * (#114).
+	 */
+	u32 boot_sync_low;
+
+	/**
 	 * @reset_pending: The block reset was held back at display start
 	 * because the other HDMI output was being taken over, and is done by
 	 * the first enable instead (#114).

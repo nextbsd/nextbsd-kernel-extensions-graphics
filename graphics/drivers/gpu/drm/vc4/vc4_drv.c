@@ -471,9 +471,18 @@ static void vc4_fbdev_start(struct drm_device *drm)
 		 * instead of the connector's preferred one -- on a 4K monitor
 		 * the firmware boots at 1920x1080, and the takeover used to
 		 * jump to 3840x2160. A text boot records nothing.
+		 *
+		 * DEVIATION (#114): 32 bpp (XRGB8888) on vc5 and later.
+		 * Upstream asks for 16 bpp, which makes the boot console
+		 * after the takeover RGB565: the boot splash grey picks up a
+		 * green tint, and the X server cannot copy the console into
+		 * its own 24/32 bpp framebuffer when it starts, so the screen
+		 * stays black for about a second instead. GEN_4, which has no
+		 * NextBSD user, keeps upstream's 16 bpp.
 		 */
 		(void)drm_client_adopt_boot_console(drm);
-		drm_fbdev_dma_setup(drm, 16);
+		drm_fbdev_dma_setup(drm,
+		    to_vc4_dev(drm)->gen > VC4_GEN_4 ? 32 : 16);
 
 		/*
 		 * DEVIATION (#51): probe the connectors explicitly.

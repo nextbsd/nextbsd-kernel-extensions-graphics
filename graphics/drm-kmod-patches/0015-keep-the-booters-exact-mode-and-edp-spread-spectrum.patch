@@ -33,6 +33,15 @@ i915 (panels):
   asked for before matching by refresh rate: the booter's 60.18 Hz and the
   EDID's 60.03 Hz both round to 60, and the first would always win.
 
+Console hand-off (all drivers):
+- WindowServer opens the DRM node as soon as drm_dev_register() creates
+  it, before the driver's fbdev client registers, and becoming DRM master
+  releases the boot splash (kPEReleaseScreen). __register_framebuffer()
+  then took the console as text and cleared the new fbdev buffer: on the
+  T460s, the booter's framebuffer i915 reuses, so the splash went black
+  until WindowServer's first frame (about 5 s). With the console released
+  the switch no longer clears: the pixels are the display server's.
+
 i915 (DP M/N):
 - A GOP can round a link's DP M/N values differently from i915 (the
   T460s booter has data_m 5248979 / link_m 291609 where i915 computes
@@ -468,6 +477,58 @@ index 15a8c89..526eaea 100644
  const struct drm_display_mode *
  intel_panel_preferred_fixed_mode(struct intel_connector *connector);
  const struct drm_display_mode *
+diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
+index bbcc2cf..b846c9f 100644
+--- a/drivers/gpu/drm/linux_fb.c
++++ b/drivers/gpu/drm/linux_fb.c
+@@ -112,6 +112,29 @@ pe_console_graphics(void)
+ 	return (strcmp(state, "graphics") == 0 || strcmp(state, "paused") == 0);
+ }
+ 
++/*
++ * NextBSD (E93): true when a display server took the screen from the boot
++ * splash (hw.iokit.console.state "released", kPEReleaseScreen from the
++ * first DRM master). The pixels are the display server's from then on; the
++ * console does not clear or paint them. Sleeping context.
++ */
++static bool
++pe_console_released(void)
++{
++	char state[16];
++	size_t len;
++	int error;
++
++	len = sizeof(state);
++	error = kernel_sysctlbyname(curthread,
++	    __DECONST(char *, "hw.iokit.console.state"), state, &len, NULL, 0,
++	    NULL, 0);
++	if (error != 0 || len == 0)
++		return (false);
++	state[sizeof(state) - 1] = '\0';
++	return (strcmp(state, "released") == 0);
++}
++
+ /*
+  * kPEDisableScreen and kPEEnableScreen are a pair and do not nest on the
+  * kernel side (xnu's gc_pause()), so send each at most once per pair.
+@@ -419,7 +442,16 @@ __register_framebuffer(struct linux_fb_info *fb_info)
+ 		pe_screen_disable(NULL);
+ 		pe_prefill_fbdev(fb_helper, fb_info);
+ 	}
+-	vt_drmfb_inherit = graphics;
++	/*
++	 * NextBSD (E93): a display server can take the screen before the
++	 * driver's fbdev registers (WindowServer opens the DRM node as soon
++	 * as it appears, and drm_dev_register() comes before the fbdev
++	 * client). The splash is then released, the screen is the display
++	 * server's, and the switch must not clear it either: the booter's
++	 * framebuffer i915 reused still shows the splash until the display
++	 * server's first frame.
++	 */
++	vt_drmfb_inherit = graphics || pe_console_released();
+ 	err = vt_drmfb_attach(&fb_info->fbio);
+ 	vt_drmfb_inherit = false;
+ 	if (err != 0) {
 diff --git a/include/drm/drm_client.h b/include/drm/drm_client.h
 index 04342f1..3d89ad6 100644
 --- a/include/drm/drm_client.h

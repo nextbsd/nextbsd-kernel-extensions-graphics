@@ -34,6 +34,8 @@
 #include <sys/mutex.h>
 #include <sys/queue.h>
 #include <sys/rman.h>
+#include <sys/taskqueue.h>
+#include <machine/atomic.h>
 
 #include <machine/bus.h>
 #include <machine/resource.h>
@@ -53,6 +55,9 @@ struct lkpi_of_irq {
 	irq_handler_t			 handler;
 	irq_handler_t			 thread_handler;
 	void				*handler_arg;
+	int				 rid;
+	volatile u_int			 want_on;	/* enable_irq()/disable_irq() */
+	struct task			 apply;		/* makes cookie match want_on */
 };
 
 static TAILQ_HEAD(, lkpi_of_irq) lkpi_of_irqs =
@@ -132,6 +137,91 @@ lkpi_of_irq_thread(void *p)
 		e->thread_handler((int)e->irq, e->handler_arg);
 }
 
+/*
+ * enable_irq()/disable_irq() for a device-tree interrupt (nextbsd/nextbsd#1110).
+ *
+ * Linux masks the line; LinuxKPI's own lkpi_enable_irq()/lkpi_disable_irq()
+ * look the number up on the PCI list and silently do nothing for these. The
+ * bcm2712 HVS has no register to mask its per-channel EOF interrupts, so
+ * vc4_hvs.c requests them with IRQF_NO_AUTOEN and switches the line itself,
+ * from atomic context (under its mm_lock, and from inside its own handler).
+ * With both calls ignored the EOF line fired every frame forever, about
+ * 60 times a second with the desktop idle, and the handler returned
+ * IRQ_NONE each time.
+ *
+ * Here the handler is set up while the driver wants the line and torn down
+ * while it doesn't; INTRNG masks the line at the controller when its last
+ * handler goes (PIC_DISABLE_INTR in intr_teardown_irq) and unmasks it on
+ * setup. Both may sleep, so enable/disable only record what the driver wants
+ * and queue `apply`, which runs on taskqueue_thread and brings the handler in
+ * line. A task never runs concurrently with itself, so `cookie` has a single
+ * writer, and a change that lands while it runs re-queues it. Calls are not
+ * counted as Linux's are; vc4_hvs.c keeps its own enabled flag and never nests
+ * them.
+ */
+static void
+lkpi_of_irq_apply(void *ctx, int pending __unused)
+{
+	struct lkpi_of_irq *e = ctx;
+	int error;
+
+	if (atomic_load_acq_int(&e->want_on) != 0) {
+		if (e->cookie != NULL)
+			return;
+		error = bus_setup_intr(e->dev->bsddev, e->res,
+		    INTR_TYPE_MISC | INTR_MPSAFE, lkpi_of_irq_filter,
+		    lkpi_of_irq_thread, e, &e->cookie);
+		if (error != 0) {
+			e->cookie = NULL;
+			device_printf(e->dev->bsddev,
+			    "can't enable interrupt rid %d: %d\n", e->rid,
+			    error);
+		}
+	} else if (e->cookie != NULL) {
+		(void)bus_teardown_intr(e->dev->bsddev, e->res, e->cookie);
+		e->cookie = NULL;
+	}
+}
+
+static struct lkpi_of_irq *
+lkpi_of_irq_find(unsigned int irq)
+{
+	struct lkpi_of_irq *e;
+
+	mtx_lock(&lkpi_of_irq_mtx);
+	TAILQ_FOREACH(e, &lkpi_of_irqs, link) {
+		if (e->irq == irq)
+			break;
+	}
+	mtx_unlock(&lkpi_of_irq_mtx);
+	return (e);
+}
+
+int
+lkpi_of_enable_irq(unsigned int irq)
+{
+	struct lkpi_of_irq *e;
+
+	e = lkpi_of_irq_find(irq);
+	if (e == NULL)
+		return (-EINVAL);
+	atomic_store_rel_int(&e->want_on, 1);
+	taskqueue_enqueue(taskqueue_thread, &e->apply);
+	return (0);
+}
+
+void
+lkpi_of_disable_irq(unsigned int irq)
+{
+	struct lkpi_of_irq *e;
+
+	e = lkpi_of_irq_find(irq);
+	if (e == NULL)
+		return;
+	atomic_store_rel_int(&e->want_on, 0);
+	taskqueue_enqueue(taskqueue_thread, &e->apply);
+}
+
 int
 lkpi_of_request_irq(struct device *xdev, unsigned int irq,
     irq_handler_t handler, irq_handler_t thread_handler,
@@ -170,19 +260,27 @@ lkpi_of_request_irq(struct device *xdev, unsigned int irq,
 	e->handler = handler;
 	e->thread_handler = thread_handler;
 	e->handler_arg = arg;
+	e->rid = rid;
+	TASK_INIT(&e->apply, 0, lkpi_of_irq_apply, e);
 
 	/*
 	 * The ithread is unconditional now: the filter always returns
 	 * FILTER_SCHEDULE_THREAD, and scheduling a thread that was never
 	 * registered panics in the ithread layer.
+	 *
+	 * IRQF_NO_AUTOEN: leave the line masked until enable_irq().
 	 */
-	error = bus_setup_intr(xdev->bsddev, res,
-	    INTR_TYPE_MISC | INTR_MPSAFE, lkpi_of_irq_filter,
-	    lkpi_of_irq_thread, e, &e->cookie);
-	if (error != 0) {
-		bus_release_resource(xdev->bsddev, SYS_RES_IRQ, rid, res);
-		free(e, M_DEVBUF);
-		return (-error);
+	if ((flags & IRQF_NO_AUTOEN) == 0) {
+		e->want_on = 1;
+		error = bus_setup_intr(xdev->bsddev, res,
+		    INTR_TYPE_MISC | INTR_MPSAFE, lkpi_of_irq_filter,
+		    lkpi_of_irq_thread, e, &e->cookie);
+		if (error != 0) {
+			bus_release_resource(xdev->bsddev, SYS_RES_IRQ, rid,
+			    res);
+			free(e, M_DEVBUF);
+			return (-error);
+		}
 	}
 
 	mtx_lock(&lkpi_of_irq_mtx);
@@ -207,6 +305,8 @@ lkpi_of_free_irq(struct device *xdev, unsigned int irq, void *arg)
 			continue;
 		TAILQ_REMOVE(&lkpi_of_irqs, e, link);
 		mtx_unlock(&lkpi_of_irq_mtx);
+		/* Off the list, so nothing queues it again; let it finish. */
+		taskqueue_drain(taskqueue_thread, &e->apply);
 		if (e->cookie != NULL)
 			bus_teardown_intr(xdev->bsddev, e->res, e->cookie);
 		if (e->res != NULL)

@@ -161,10 +161,12 @@ struct cec_msg {
 /*
  * Request the interrupt but leave it disabled; the driver enables it when it
  * wants it. vc4_hvs uses this for the EOF interrupts, which are only enabled
- * while a channel is running.
+ * while stale display lists wait to be freed. Linux's value; lkpi_irq.c
+ * honours it for device-tree interrupts (nextbsd/nextbsd#1110). The same
+ * definition is in <linux/interrupt.h>.
  */
 #ifndef IRQF_NO_AUTOEN
-#define	IRQF_NO_AUTOEN		0
+#define	IRQF_NO_AUTOEN		0x00080000
 #endif
 
 /*

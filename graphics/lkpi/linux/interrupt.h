@@ -37,11 +37,14 @@
 #define	LKPI_IRQ_SYM(n)		LKPI_IRQ_SYM1(LKPI_PFX, n)
 #define	lkpi_of_request_irq	LKPI_IRQ_SYM(lkpi_of_request_irq)
 #define	lkpi_of_free_irq	LKPI_IRQ_SYM(lkpi_of_free_irq)
+#define	lkpi_of_enable_irq	LKPI_IRQ_SYM(lkpi_of_enable_irq)
+#define	lkpi_of_disable_irq	LKPI_IRQ_SYM(lkpi_of_disable_irq)
 
 #include <linux/cpu.h>
 #include <linux/device.h>
 #include <linux/pci.h>
 #include <linux/irqreturn.h>
+#include <linux/lkpi_irq_of.h>
 #include <linux/hardirq.h>
 
 #include <sys/param.h>
@@ -51,6 +54,9 @@ typedef	irqreturn_t	(*irq_handler_t)(int, void *);
 
 #define	IRQF_SHARED		0x0004	/* Historically */
 #define	IRQF_NOBALANCING	0
+#ifndef IRQF_NO_AUTOEN
+#define	IRQF_NO_AUTOEN		0x00080000	/* as in lkpi_drm.h */
+#endif
 
 #define	IRQ_DISABLE_UNLAZY	0
 
@@ -82,6 +88,8 @@ int  lkpi_request_irq(struct device *, unsigned int, irq_handler_t,
 int  lkpi_of_request_irq(struct device *, unsigned int, irq_handler_t,
 	irq_handler_t, unsigned long, const char *, void *);
 void lkpi_of_free_irq(struct device *, unsigned int, void *);
+int  lkpi_of_enable_irq(unsigned int);
+void lkpi_of_disable_irq(unsigned int);
 int  lkpi_enable_irq(unsigned int);
 void lkpi_disable_irq(unsigned int);
 int  lkpi_bind_irq_to_cpu(unsigned int, int);
@@ -124,22 +132,33 @@ devm_request_threaded_irq(struct device *dev, int irq,
 	    flags, name, arg));
 }
 
+/*
+ * The kernel's lkpi_enable_irq()/lkpi_disable_irq() find their device on
+ * the PCI list only, so for a device-tree interrupt they did nothing and the
+ * line stayed live (nextbsd/nextbsd#1110). Tagged interrupts go to
+ * lkpi_irq.c instead.
+ */
 static inline int
 enable_irq(unsigned int irq)
 {
+	if (LKPI_IRQ_IS_OF(irq))
+		return (lkpi_of_enable_irq(irq));
 	return (lkpi_enable_irq(irq));
 }
 
 static inline void
 disable_irq(unsigned int irq)
 {
-	lkpi_disable_irq(irq);
+	if (LKPI_IRQ_IS_OF(irq))
+		lkpi_of_disable_irq(irq);
+	else
+		lkpi_disable_irq(irq);
 }
 
 static inline void
 disable_irq_nosync(unsigned int irq)
 {
-	lkpi_disable_irq(irq);
+	disable_irq(irq);
 }
 
 static inline int

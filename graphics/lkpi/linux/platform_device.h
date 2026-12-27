@@ -77,12 +77,7 @@
  * request_irq() will not understand -- so multi-IRQ is declared here but not
  * yet functional end to end (#51).
  */
-#ifndef LKPI_IRQ_OF_TAG
-#define	LKPI_IRQ_OF_TAG		0x40000000u
-#define	LKPI_IRQ_OF(rid)	(LKPI_IRQ_OF_TAG | (unsigned)(rid))
-#define	LKPI_IRQ_IS_OF(irq)	(((unsigned)(irq) & LKPI_IRQ_OF_TAG) != 0)
-#define	LKPI_IRQ_OF_RID(irq)	((int)((unsigned)(irq) & 0xffffu))
-#endif
+#include <linux/lkpi_irq_of.h>
 
 
 /*

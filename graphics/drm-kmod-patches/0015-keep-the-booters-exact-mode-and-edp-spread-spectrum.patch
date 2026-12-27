@@ -33,6 +33,13 @@ i915 (panels):
   asked for before matching by refresh rate: the booter's 60.18 Hz and the
   EDID's 60.03 Hz both round to 60, and the first would always win.
 
+i915 (DP M/N):
+- A GOP can round a link's DP M/N values differently from i915 (the
+  T460s booter has data_m 5248979 / link_m 291609 where i915 computes
+  5249000 / 291610). When the N values and TU match and the M values
+  differ by rounding only (within 10 ppm), the fastset check keeps the
+  values already in the hardware (intel_crtc_keep_link_m_n()).
+
 i915 (Skylake to Comet Lake, eDP on DPLL0):
 - skl_ddi_dp_set_dpll_hw_state() sets DPLL_CTRL1_SSC for eDP when the VBT
   asks for spread spectrum (intel_panel_use_ssc(), the flag i915 already
@@ -230,6 +237,63 @@ index aa3ba66..3b3eaf9 100644
  		return;
  
  	switch (val & DPLL_CTRL1_LINK_RATE_MASK(SKL_DPLL0)) {
+diff --git a/drivers/gpu/drm/i915/display/intel_display.c b/drivers/gpu/drm/i915/display/intel_display.c
+index 2b4552c..24b579c 100644
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -5753,12 +5753,52 @@ static int intel_modeset_checks(struct intel_atomic_state *state)
+ 	return 0;
+ }
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (E93): two M values for the same N that differ by rounding only
++ * (within 10 parts per million).
++ */
++static bool intel_link_m_rounding(u32 m1, u32 m2)
++{
++	u64 diff = m1 > m2 ? m1 - m2 : m2 - m1;
++
++	return diff * 100000 <= max(m1, m2);
++}
++
++/*
++ * NextBSD (E93): a GOP can round the DP M/N values of a link differently
++ * from i915 (a T460s booter has data_m 5248979 and link_m 291609 where
++ * i915 computes 5249000 and 291610). They describe the same link, so keep
++ * the values already in the hardware rather than turning the panel off and
++ * on to rewrite them.
++ */
++static void intel_crtc_keep_link_m_n(const struct intel_crtc_state *old_crtc_state,
++				     struct intel_crtc_state *new_crtc_state)
++{
++	const struct intel_link_m_n *o = &old_crtc_state->dp_m_n;
++	struct intel_link_m_n *n = &new_crtc_state->dp_m_n;
++
++	if (!old_crtc_state->hw.active || o->data_n == 0 || o->link_n == 0)
++		return;
++	if (o->tu != n->tu || o->data_n != n->data_n || o->link_n != n->link_n)
++		return;
++	if (!intel_link_m_rounding(o->data_m, n->data_m) ||
++	    !intel_link_m_rounding(o->link_m, n->link_m))
++		return;
++	*n = *o;
++}
++#endif
++
+ static void intel_crtc_check_fastset(const struct intel_crtc_state *old_crtc_state,
+ 				     struct intel_crtc_state *new_crtc_state)
+ {
+ 	struct intel_crtc *crtc = to_intel_crtc(new_crtc_state->uapi.crtc);
+ 	struct drm_i915_private *i915 = to_i915(crtc->base.dev);
+ 
++#ifdef __FreeBSD__
++	intel_crtc_keep_link_m_n(old_crtc_state, new_crtc_state);
++#endif
++
+ 	/* only allow LRR when the timings stay within the VRR range */
+ 	if (old_crtc_state->vrr.in_range != new_crtc_state->vrr.in_range)
+ 		new_crtc_state->update_lrr = false;
 diff --git a/drivers/gpu/drm/i915/display/intel_dpll_mgr.c b/drivers/gpu/drm/i915/display/intel_dpll_mgr.c
 index f490b21..ed853b9 100644
 --- a/drivers/gpu/drm/i915/display/intel_dpll_mgr.c

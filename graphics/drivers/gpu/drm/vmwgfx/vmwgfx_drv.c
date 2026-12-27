@@ -35,6 +35,7 @@
 #include "vmwgfx_vkms.h"
 #include "ttm_object.h"
 
+#include <drm/drm_client.h>
 #include <drm/drm_aperture.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_ttm.h>
@@ -1811,6 +1812,13 @@ static int vmw_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	vmw_fifo_resource_inc(vmw);
 	vmw_svga_enable(vmw);
+#ifdef __FreeBSD__
+	/*
+	 * NextBSD (E93): if this is the display the booter set up, fbdev
+	 * keeps its mode (drm-kmod patch 0014).
+	 */
+	(void)drm_client_adopt_boot_console_pci(&vmw->drm, pdev);
+#endif
 	drm_fbdev_ttm_setup(&vmw->drm,  0);
 
 	vmw_debugfs_gem_init(vmw);

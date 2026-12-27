@@ -93,7 +93,8 @@ SRCS	+=			\
 	pci_if.h		\
 	ofw_bus_if.h		\
 	vnode_if.h		\
-	clknode_if.h
+	clknode_if.h		\
+	iicbus_if.h
 
 CLEANFILES+= ${KMOD}.ko.full ${KMOD}.ko.debug
 

@@ -36,6 +36,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_shmem.h>
+#include <drm/drm_client.h>
 
 #ifdef __FreeBSD__
 #include <sys/kernel.h>	/* TUNABLE_INT_FETCH */
@@ -79,6 +80,38 @@ pci_is_vga(struct pci_dev *pdev)
 	if ((pdev->class >> 8) == PCI_CLASS_NOT_DEFINED_VGA)
 		return (true);
 	return (false);
+}
+
+/*
+ * NextBSD (E93): keep the boot mode.
+ *
+ * When base virtio_gpu(4) handed this device over running (nextbsd-kernel
+ * patch 0112), the host is still showing base's framebuffer, which on a
+ * graphics boot is the booter's mode with the splash drawn for it (patch
+ * 0152). Tell the fbdev client to keep that size (drm_client_adopt_boot_mode(),
+ * drm-kmod patch 0013) so its first commit doesn't resize the display to
+ * the connector's preferred mode. WindowServer's own modeset, when it opens
+ * the device, is then the only size change. Without a handoff, or on a text
+ * boot (drm_client_boot_console_mode() fails), nothing is recorded and fbdev
+ * picks the preferred mode as before.
+ */
+uint32_t vtgpu_handoff_resource(device_t dev);
+
+static void
+virtio_gpu_bsd_adopt_boot_mode(struct drm_device *dev)
+{
+	struct virtio_gpu_device *vgdev = dev->dev_private;
+	unsigned int width, height;
+	int error;
+
+	if (vtgpu_handoff_resource(vgdev->vdev->bsddev) == 0)
+		return;
+	if (!drm_client_boot_console_mode(&width, &height))
+		return;
+	error = drm_client_adopt_boot_mode(dev, width, height);
+	if (error != 0)
+		DRM_INFO("can't keep the boot mode %ux%u (%d)\n", width,
+		    height, error);
 }
 #endif /* __FreeBSD__ */
 
@@ -173,9 +206,10 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 		int fbdev = 1;
 
 		TUNABLE_INT_FETCH("hw.virtio_gpu_drm.fbdev", &fbdev);
-		if (fbdev != 0)
+		if (fbdev != 0) {
+			virtio_gpu_bsd_adopt_boot_mode(dev);
 			drm_fbdev_shmem_setup(vdev->priv, 32);
-		else
+		} else
 			DRM_INFO("fbdev emulation disabled by "
 			    "hw.virtio_gpu_drm.fbdev=0\n");
 	}

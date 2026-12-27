@@ -1,0 +1,355 @@
+drm_client_modeset: keep the boot mode a driver adopted
+
+E93 sets the mode once, before the kernel: loader.efi picks it (or the GPU
+firmware does), draws the splash for it, and nothing after that should
+change the screen size until WindowServer starts. Darwin's IOFramebuffer
+adopts the booter's mode the same way. The in-kernel fbdev client broke
+this: drm_client_modeset_probe() picks every connector's preferred mode,
+so the first fbdev commit resizes the display under the splash. On a UTM
+VM that is the jump from 800x600 to 1280x800 about 15 s into the boot,
+with WindowServer not even loaded.
+
+This is the shared half of the drm-kmod -> IOFramebuffer bridge's
+"adopt_boot_mode" hook (E93 plan, decision 4). A driver that took over the
+running display declares the size on screen once, before its fbdev setup:
+
+	unsigned int w, h;
+
+	if (<the driver kept the firmware's scanout> &&
+	    drm_client_boot_console_mode(&w, &h))
+		drm_client_adopt_boot_mode(dev, w, h);
+
+- drm_client_boot_console_mode() reads the platform expert's console
+  record, hw.iokit.console.width and .height, when hw.iokit.console.state
+  is "graphics" or "paused". On a text boot, or a kernel without the
+  platform expert, it returns false.
+- drm_client_adopt_boot_mode() records WxH for the device. It checks the
+  console state again and records nothing on a text boot. The record is
+  freed with the device (drmm action).
+- drm_client_modeset_probe() then swaps the chosen mode of every enabled
+  connector for that connector's WxH mode (the preferred one of that size,
+  else the first, never interlaced). It is all or nothing, so a cloned
+  configuration stays cloned: if an enabled connector has no WxH mode, or
+  is tiled, or WxH is larger than the probe's limit, upstream's choice
+  stands. The fbdev buffer is sized from those modes, so it is WxH too.
+
+The first real size change is then the display server's: WindowServer
+picks the preferred mode when it opens the device.
+
+Drivers that don't call drm_client_adopt_boot_mode() keep upstream's
+choice byte for byte; i915, amdgpu, vc4 and nvidia-drm opt in later from
+their own adoption paths, and can pass the size they read from their own
+hardware instead of the console's. The kernel is reached only through its
+sysctls, the contract of patch 0009, so drm.ko links nothing from the
+kernel side.
+
+Refs nextbsd/nextbsd#1072, nextbsd/nextbsd-kernel-extensions-graphics#131.
+
+diff --git a/drivers/gpu/drm/drm_client_modeset.c b/drivers/gpu/drm/drm_client_modeset.c
+index fd620f7..e8ba75c 100644
+--- a/drivers/gpu/drm/drm_client_modeset.c
++++ b/drivers/gpu/drm/drm_client_modeset.c
+@@ -26,8 +26,268 @@
+ #include "drm_crtc_internal.h"
+ #include "drm_internal.h"
+ 
++#ifdef __FreeBSD__
++#include <sys/sysctl.h>		/* kernel_sysctlbyname() */
++
++#include <drm/drm_managed.h>
++#endif
++
+ #define DRM_CLIENT_MAX_CLONED_CONNECTORS	8
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (E93): keep the boot mode.
++ *
++ * On a graphics boot the booter (loader.efi, or the GPU firmware) sets the
++ * mode once and the splash is drawn for it; nothing after that should change
++ * the screen size until WindowServer starts (decision 4 of the E93 plan,
++ * Darwin's IOFramebuffer adopting the booter's mode). The in-kernel fbdev
++ * client is the piece that broke this: its first commit sets every
++ * connector's preferred mode, whatever was on screen.
++ *
++ * A driver that has adopted the running display declares it once, before it
++ * sets up fbdev emulation:
++ *
++ *	unsigned int w, h;
++ *
++ *	if (<the driver kept the firmware's scanout> &&
++ *	    drm_client_boot_console_mode(&w, &h))
++ *		drm_client_adopt_boot_mode(dev, w, h);
++ *
++ * drm_client_modeset_probe() then picks the connector mode of that size
++ * instead of the preferred one, so the fbdev buffer and its first commit
++ * keep the size already on screen. The first real mode change is the
++ * display server's (WindowServer picks the preferred mode when it opens the
++ * device). A driver that reads its own hardware state (i915, vc4, amdgpu)
++ * can pass the size it read instead of the console's.
++ *
++ * Opt-in only: devices that never call drm_client_adopt_boot_mode() keep
++ * upstream's choice byte for byte. Text boots (-v, -s, a serial console, a
++ * kernel without the platform expert) never record a mode, because both
++ * calls check the console state. The kernel is reached only through its
++ * hw.iokit.console sysctls, the contract of patch 0009, so drm.ko links
++ * nothing from the kernel side.
++ */
++struct drm_client_boot_mode {
++	struct list_head	 head;
++	struct drm_device	*dev;
++	unsigned int		 width;
++	unsigned int		 height;
++};
++
++static LIST_HEAD(drm_client_boot_modes);
++static DEFINE_MUTEX(drm_client_boot_modes_lock);
++
++/* hw.iokit.console.state is "graphics" or "paused". Sleeping context. */
++static bool
++drm_client_console_graphics(void)
++{
++	char state[16];
++	size_t len;
++	int error;
++
++	len = sizeof(state);
++	error = kernel_sysctlbyname(curthread,
++	    __DECONST(char *, "hw.iokit.console.state"), state, &len, NULL, 0,
++	    NULL, 0);
++	if (error != 0 || len == 0)
++		return (false);
++	state[sizeof(state) - 1] = '\0';
++	return (strcmp(state, "graphics") == 0 || strcmp(state, "paused") == 0);
++}
++
++static bool
++drm_client_console_ulong(const char *name, unsigned long *val)
++{
++	size_t len;
++	int error;
++
++	len = sizeof(*val);
++	error = kernel_sysctlbyname(curthread, __DECONST(char *, name), val,
++	    &len, NULL, 0, NULL, 0);
++	return (error == 0 && len == sizeof(*val));
++}
++
++/**
++ * drm_client_boot_console_mode - the size on screen on a graphics boot
++ * @width: returns the console's width in pixels
++ * @height: returns the console's height in pixels
++ *
++ * Reads the platform expert's console record (hw.iokit.console.width and
++ * height): the booter's mode, or the boot framebuffer that took the console
++ * late. Returns false on a text boot or a kernel without the platform
++ * expert. Sleeping context.
++ */
++bool
++drm_client_boot_console_mode(unsigned int *width, unsigned int *height)
++{
++	unsigned long w, h;
++
++	if (!drm_client_console_graphics())
++		return (false);
++	if (!drm_client_console_ulong("hw.iokit.console.width", &w) ||
++	    !drm_client_console_ulong("hw.iokit.console.height", &h))
++		return (false);
++	if (w == 0 || h == 0 || w > INT_MAX || h > INT_MAX)
++		return (false);
++	*width = w;
++	*height = h;
++	return (true);
++}
++EXPORT_SYMBOL(drm_client_boot_console_mode);
++
++static void
++drm_client_boot_mode_release(struct drm_device *dev, void *arg)
++{
++	struct drm_client_boot_mode *bm = arg;
++
++	mutex_lock(&drm_client_boot_modes_lock);
++	list_del(&bm->head);
++	mutex_unlock(&drm_client_boot_modes_lock);
++	kfree(bm);
++}
++
++/**
++ * drm_client_adopt_boot_mode - keep the boot mode for in-kernel clients
++ * @dev: DRM device that adopted the running display
++ * @width: width of the mode on screen
++ * @height: height of the mode on screen
++ *
++ * Declares that @dev took over the display without a modeset and that
++ * @width x @height is on screen. Call it before drm_dev_register()'s fbdev
++ * setup (drm_fbdev_*_setup()). Does nothing on a text boot. The record lives
++ * as long as @dev.
++ *
++ * Returns 0 when the mode is recorded, -ENODEV on a text boot, -EINVAL for
++ * an empty size, -ENOMEM.
++ */
++int
++drm_client_adopt_boot_mode(struct drm_device *dev, unsigned int width,
++    unsigned int height)
++{
++	struct drm_client_boot_mode *bm;
++
++	if (width == 0 || height == 0 || width > INT_MAX || height > INT_MAX)
++		return (-EINVAL);
++	if (!drm_client_console_graphics())
++		return (-ENODEV);
++
++	mutex_lock(&drm_client_boot_modes_lock);
++	list_for_each_entry(bm, &drm_client_boot_modes, head) {
++		if (bm->dev == dev) {
++			bm->width = width;
++			bm->height = height;
++			mutex_unlock(&drm_client_boot_modes_lock);
++			return (0);
++		}
++	}
++	mutex_unlock(&drm_client_boot_modes_lock);
++
++	bm = kzalloc(sizeof(*bm), GFP_KERNEL);
++	if (bm == NULL)
++		return (-ENOMEM);
++	bm->dev = dev;
++	bm->width = width;
++	bm->height = height;
++	INIT_LIST_HEAD(&bm->head);
++	mutex_lock(&drm_client_boot_modes_lock);
++	list_add_tail(&bm->head, &drm_client_boot_modes);
++	mutex_unlock(&drm_client_boot_modes_lock);
++	drm_info(dev, "boot mode adopted: %ux%u; fbdev keeps it\n", width,
++	    height);
++	return (drmm_add_action_or_reset(dev, drm_client_boot_mode_release,
++	    bm));
++}
++EXPORT_SYMBOL(drm_client_adopt_boot_mode);
++
++static bool
++drm_client_boot_mode_lookup(struct drm_device *dev, unsigned int *width,
++    unsigned int *height)
++{
++	struct drm_client_boot_mode *bm;
++	bool found = false;
++
++	mutex_lock(&drm_client_boot_modes_lock);
++	list_for_each_entry(bm, &drm_client_boot_modes, head) {
++		if (bm->dev == dev) {
++			*width = bm->width;
++			*height = bm->height;
++			found = true;
++			break;
++		}
++	}
++	mutex_unlock(&drm_client_boot_modes_lock);
++	return (found);
++}
++
++static struct drm_display_mode *
++drm_connector_boot_mode(struct drm_connector *connector, unsigned int width,
++    unsigned int height)
++{
++	struct drm_display_mode *mode, *found = NULL;
++
++	list_for_each_entry(mode, &connector->modes, head) {
++		if (mode->hdisplay != width || mode->vdisplay != height ||
++		    (mode->flags & DRM_MODE_FLAG_INTERLACE))
++			continue;
++		if (mode->type & DRM_MODE_TYPE_PREFERRED)
++			return (mode);
++		if (found == NULL)
++			found = mode;
++	}
++	return (found);
++}
++
++/*
++ * Replace the modes picked for the enabled connectors with the adopted boot
++ * mode. All or nothing, so a cloned configuration stays cloned: if one
++ * enabled connector has no mode of that size, upstream's choice stands.
++ * Tiled connectors keep upstream's choice. Called with
++ * mode_config.mutex held.
++ */
++static void
++drm_client_keep_boot_mode(struct drm_device *dev,
++    struct drm_connector **connectors, unsigned int connector_count,
++    struct drm_display_mode **modes, bool *enabled, unsigned int width,
++    unsigned int height)
++{
++	struct drm_display_mode **keep;
++	unsigned int bw, bh, i;
++
++	if (!drm_client_boot_mode_lookup(dev, &bw, &bh))
++		return;
++	if (bw > width || bh > height)
++		return;
++
++	keep = kcalloc(connector_count, sizeof(*keep), GFP_KERNEL);
++	if (keep == NULL)
++		return;
++	for (i = 0; i < connector_count; i++) {
++		if (!enabled[i] || modes[i] == NULL)
++			continue;
++		if (connectors[i]->has_tile)
++			goto out;
++		keep[i] = drm_connector_boot_mode(connectors[i], bw, bh);
++		if (keep[i] == NULL) {
++			drm_dbg_kms(dev, "[CONNECTOR:%d:%s] no %ux%u mode; "
++			    "boot mode not kept\n", connectors[i]->base.id,
++			    connectors[i]->name, bw, bh);
++			goto out;
++		}
++	}
++	for (i = 0; i < connector_count; i++) {
++		if (keep[i] == NULL || keep[i] == modes[i])
++			continue;
++		drm_dbg_kms(dev, "[CONNECTOR:%d:%s] keeping the boot mode %s "
++		    "instead of %s\n", connectors[i]->base.id,
++		    connectors[i]->name, keep[i]->name, modes[i]->name);
++		modes[i] = keep[i];
++	}
++out:
++	kfree(keep);
++}
++#endif /* __FreeBSD__ */
++
+ struct drm_client_offset {
+ 	int x, y;
+ };
+@@ -866,6 +1126,12 @@ int drm_client_modeset_probe(struct drm_client_dev *client, unsigned int width,
+ 				      crtcs, modes, 0, width, height);
+ 	}
+ 
++#ifdef __FreeBSD__
++	/* NextBSD (E93): a driver that adopted the boot mode keeps it. */
++	drm_client_keep_boot_mode(dev, connectors, connector_count, modes,
++				  enabled, width, height);
++#endif
++
+ 	drm_client_modeset_release(client);
+ 
+ 	for (i = 0; i < connector_count; i++) {
+diff --git a/include/drm/drm_client.h b/include/drm/drm_client.h
+index bc0e66f..e7e02de 100644
+--- a/include/drm/drm_client.h
++++ b/include/drm/drm_client.h
+@@ -182,6 +182,17 @@ int drm_client_modeset_commit_locked(struct drm_client_dev *client);
+ int drm_client_modeset_commit(struct drm_client_dev *client);
+ int drm_client_modeset_dpms(struct drm_client_dev *client, int mode);
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (E93): a driver that took over the running display declares the
++ * size on screen, and the in-kernel clients (fbdev) keep it instead of the
++ * connector's preferred mode. Graphics boots only. See drm_client_modeset.c.
++ */
++bool drm_client_boot_console_mode(unsigned int *width, unsigned int *height);
++int drm_client_adopt_boot_mode(struct drm_device *dev, unsigned int width,
++			       unsigned int height);
++#endif
++
+ /**
+  * drm_client_for_each_modeset() - Iterate over client modesets
+  * @modeset: &drm_mode_set loop cursor

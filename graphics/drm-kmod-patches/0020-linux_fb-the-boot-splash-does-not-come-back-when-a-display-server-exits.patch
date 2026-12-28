@@ -13,9 +13,9 @@ The console released the splash at the display server's start
 (kPEReleaseScreen) and never repaints it, so the pixels it left must not
 come back either. linux_fb_forget_boot_picture() clears the buffer that got
 the splash to black, once, when it is about to be scanned out again after
-a display server has put a picture of its own on screen, which no console
-state name has to tell: from drm_mode_setcrtc() when the fbdev framebuffer is set, and from
-drm_client_dev_restore() at lastclose. A client that becomes master and
+a display server has put a picture of its own on screen (no console state
+is read for that): from drm_mode_setcrtc() when the fbdev framebuffer is
+set, and from drm_client_dev_restore() at lastclose. A client that becomes master and
 closes again before drawing (a probe at boot) leaves the splash alone, so
 the boot path, a text boot and a text console drawn into the buffer later
 are untouched.

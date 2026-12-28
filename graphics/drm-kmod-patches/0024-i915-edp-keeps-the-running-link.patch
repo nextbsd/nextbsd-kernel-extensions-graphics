@@ -1,0 +1,85 @@
+i915: eDP keeps the running link when the mode does not change (E93 #1140)
+
+TEST BUILD for hand testing on the XPS 13 9320; no PR yet.
+
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index eb4952b..4980f0f 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -2459,6 +2459,64 @@ intel_dp_compute_config_link_bpp_limits(struct intel_dp *intel_dp,
+ 	return true;
+ }
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (E93, nextbsd/nextbsd#1140): on eDP, a commit that keeps the mode
++ * the pipe already runs keeps the link it runs too: the same pipe bpp, link
++ * rate and lane count. The GOP of a Dell XPS 13 9320 lights its 3840x2400
++ * panel at 24 bpp over 4 lanes at 5.4 Gbps; i915 would pick the panel's
++ * 30 bpp at 8.1 Gbps, which fails the fastset check and power-cycles the
++ * panel at the boot takeover (and the backlight blinks). The driver's own
++ * maximums still apply at the next real modeset (a new mode), and not after
++ * a link training failure (use_max_params).
++ */
++static void
++intel_dp_keep_running_edp_link(struct intel_dp *intel_dp,
++			       struct intel_crtc_state *crtc_state,
++			       struct link_config_limits *limits)
++{
++	struct drm_i915_private *i915 = dp_to_i915(intel_dp);
++	struct intel_atomic_state *state =
++		to_intel_atomic_state(crtc_state->uapi.state);
++	struct intel_crtc *crtc = to_intel_crtc(crtc_state->uapi.crtc);
++	const struct intel_crtc_state *old_crtc_state;
++
++	if (!intel_dp_is_edp(intel_dp) || intel_dp->use_max_params ||
++	    state == NULL || crtc == NULL)
++		return;
++
++	old_crtc_state = intel_atomic_get_old_crtc_state(state, crtc);
++	if (old_crtc_state == NULL || !old_crtc_state->hw.active ||
++	    !intel_crtc_has_type(old_crtc_state, INTEL_OUTPUT_EDP) ||
++	    old_crtc_state->dsc.compression_enable ||
++	    old_crtc_state->output_format != crtc_state->output_format ||
++	    !drm_mode_match(&old_crtc_state->hw.adjusted_mode,
++			    &crtc_state->hw.adjusted_mode,
++			    DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK |
++			    DRM_MODE_MATCH_FLAGS))
++		return;
++
++	if (old_crtc_state->port_clock < limits->min_rate ||
++	    old_crtc_state->port_clock > limits->max_rate ||
++	    old_crtc_state->lane_count < limits->min_lane_count ||
++	    old_crtc_state->lane_count > limits->max_lane_count ||
++	    old_crtc_state->pipe_bpp < limits->pipe.min_bpp ||
++	    old_crtc_state->pipe_bpp > limits->pipe.max_bpp)
++		return;
++
++	limits->min_rate = limits->max_rate = old_crtc_state->port_clock;
++	limits->min_lane_count = limits->max_lane_count =
++		old_crtc_state->lane_count;
++	limits->pipe.max_bpp = old_crtc_state->pipe_bpp;
++
++	drm_dbg_kms(&i915->drm,
++		    "[CRTC:%d:%s] eDP keeps the running link: %d bpp, %d lanes at %d kHz\n",
++		    crtc->base.base.id, crtc->base.name,
++		    old_crtc_state->pipe_bpp, old_crtc_state->lane_count,
++		    old_crtc_state->port_clock);
++}
++#endif
++
+ static bool
+ intel_dp_compute_config_limits(struct intel_dp *intel_dp,
+ 			       struct intel_crtc_state *crtc_state,
+@@ -2495,6 +2553,11 @@ intel_dp_compute_config_limits(struct intel_dp *intel_dp,
+ 
+ 	intel_dp_adjust_compliance_config(intel_dp, crtc_state, limits);
+ 
++#ifdef __FreeBSD__
++	if (!dsc)
++		intel_dp_keep_running_edp_link(intel_dp, crtc_state, limits);
++#endif
++
+ 	return intel_dp_compute_config_link_bpp_limits(intel_dp,
+ 						       crtc_state,
+ 						       dsc,

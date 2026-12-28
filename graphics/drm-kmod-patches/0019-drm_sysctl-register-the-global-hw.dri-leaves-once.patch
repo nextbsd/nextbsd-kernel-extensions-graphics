@@ -1,0 +1,75 @@
+NextBSD: register the global hw.dri leaves once, from drm.ko, not per device
+
+diff --git a/drivers/gpu/drm/drm_sysctl_freebsd.c b/drivers/gpu/drm/drm_sysctl_freebsd.c
+index f3625ef..c95416e 100644
+--- a/drivers/gpu/drm/drm_sysctl_freebsd.c
++++ b/drivers/gpu/drm/drm_sysctl_freebsd.c
+@@ -49,6 +49,25 @@ SYSCTL_DECL(_hw_drm);
+ extern int drm_vblank_offdelay;
+ extern unsigned int drm_timestamp_precision;
+ 
++/*
++ * NextBSD: hw.dri and its global leaves belong to drm.ko, not to a device.
++ * drm_sysctl_init() used to add hw.dri.debug, hw.dri.vblank_offdelay and
++ * hw.dri.timestamp_precision under each device's own sysctl context, so the
++ * second DRM device (the Pi 5 has vc4 and v3d) failed with "can't re-use a
++ * leaf", and the globals went away with the first device's context when it
++ * detached. hw.dri itself is already static (drm_os_freebsd.c); declared
++ * statically beside it, the leaves are registered once when drm.ko loads and
++ * removed when it unloads, and drm_sysctl_init() only adds hw.dri.N.
++ */
++SYSCTL_DECL(_hw_dri);
++SYSCTL_ULONG(_hw_dri, OID_AUTO, debug, CTLFLAG_RWTUN, &__drm_debug, 0,
++    "Enable debugging output");
++SYSCTL_INT(_hw_dri, OID_AUTO, vblank_offdelay, CTLFLAG_RWTUN,
++    &drm_vblank_offdelay, 0,
++    "Delay in ms before an unused vblank interrupt is turned off");
++SYSCTL_UINT(_hw_dri, OID_AUTO, timestamp_precision, CTLFLAG_RWTUN,
++    &drm_timestamp_precision, 0, "Max. error on vblank timestamps [usecs]");
++
+ static int	   drm_name_info DRM_SYSCTL_HANDLER_ARGS;
+ static int	   drm_clients_info DRM_SYSCTL_HANDLER_ARGS;
+ static int	   drm_vblank_info DRM_SYSCTL_HANDLER_ARGS;
+@@ -79,14 +98,9 @@ drm_sysctl_init(struct drm_device *dev)
+ 	info = malloc(sizeof *info, DRM_MEM_DRIVER, M_WAITOK | M_ZERO);
+ 	dev->sysctl = info;
+ 
+-	/* Add the sysctl node for DRI if it doesn't already exist */
+-	drioid = SYSCTL_ADD_NODE(&info->ctx, SYSCTL_CHILDREN(&sysctl___hw), OID_AUTO,
+-	    "dri", CTLFLAG_RW, NULL, "DRI Graphics");
+-	if (!drioid) {
+-		free(dev->sysctl, DRM_MEM_DRIVER);
+-		dev->sysctl = NULL;
+-		return (-ENOMEM);
+-	}
++	/* hw.dri is static (drm_os_freebsd.c), registered when drm.ko loads. */
++	drioid = &sysctl___hw_dri;
++	sysctl_ctx_init(&info->ctx);
+ 
+ 	/* Find the next free slot under hw.dri */
+ 	i = 0;
+@@ -131,8 +145,6 @@ drm_sysctl_init(struct drm_device *dev)
+ 			return (-ENOMEM);
+ 		}
+ 	}
+-	SYSCTL_ADD_LONG(&info->ctx, SYSCTL_CHILDREN(drioid), OID_AUTO, "debug",
+-	    CTLFLAG_RW, &__drm_debug, "Enable debugging output");
+ #ifdef notyet
+ 	if (dev->driver->sysctl_init != NULL)
+ 		dev->driver->sysctl_init(dev, &info->ctx, top);
+@@ -140,15 +152,6 @@ drm_sysctl_init(struct drm_device *dev)
+ 
+ 	drm_add_busid_modesetting(dev, &info->ctx, top);
+ 
+-	SYSCTL_ADD_INT(&info->ctx, SYSCTL_CHILDREN(drioid), OID_AUTO,
+-	    "vblank_offdelay", CTLFLAG_RW, &drm_vblank_offdelay,
+-	    sizeof(drm_vblank_offdelay),
+-	    "");
+-	SYSCTL_ADD_INT(&info->ctx, SYSCTL_CHILDREN(drioid), OID_AUTO,
+-	    "timestamp_precision", CTLFLAG_RW, &drm_timestamp_precision,
+-	    sizeof(drm_timestamp_precision),
+-	    "");
+-
+ 	return (0);
+ }
+ 

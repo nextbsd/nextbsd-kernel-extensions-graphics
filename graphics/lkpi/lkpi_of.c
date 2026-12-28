@@ -396,6 +396,39 @@ lkpi_of_irq_count(struct platform_device *pdev)
 #endif
 }
 
+/*
+ * Per-module device slots for tagged interrupt numbers (LKPI_IRQ_OF_DEV in
+ * <linux/lkpi_irq_of.h>): the first interrupt asked for on a device gives it
+ * the next free slot, and later ones reuse it. A slot is never given back; a
+ * module drives a handful of devices. A full table gives slot 0, which is
+ * what every number carried before (nextbsd/nextbsd#1110).
+ */
+static struct device *lkpi_of_irq_slots[LKPI_IRQ_OF_SLOT_MAX];
+static struct mtx lkpi_of_irq_slot_mtx;
+MTX_SYSINIT(lkpi_of_irq_slot_mtx, &lkpi_of_irq_slot_mtx, "lkpi-of-irq-slots",
+    MTX_DEF);
+
+static unsigned int
+lkpi_of_irq_slot(struct device *dev)
+{
+	unsigned int i, slot = 0;
+
+	mtx_lock(&lkpi_of_irq_slot_mtx);
+	for (i = 0; i < LKPI_IRQ_OF_SLOT_MAX; i++) {
+		if (lkpi_of_irq_slots[i] == dev) {
+			slot = i + 1;
+			break;
+		}
+		if (lkpi_of_irq_slots[i] == NULL) {
+			lkpi_of_irq_slots[i] = dev;
+			slot = i + 1;
+			break;
+		}
+	}
+	mtx_unlock(&lkpi_of_irq_slot_mtx);
+	return (slot);
+}
+
 int
 lkpi_platform_get_irq(struct platform_device *pdev, unsigned int num)
 {
@@ -416,7 +449,7 @@ lkpi_platform_get_irq(struct platform_device *pdev, unsigned int num)
 
 	if ((int)num >= lkpi_of_irq_count(pdev))
 		return (-ENXIO);
-	return ((int)LKPI_IRQ_OF(num));
+	return ((int)LKPI_IRQ_OF_DEV(lkpi_of_irq_slot(&pdev->dev), num));
 }
 
 /*
@@ -454,7 +487,8 @@ lkpi_platform_get_irq_byname(struct platform_device *pdev, const char *name)
 			OF_prop_free(names);
 			if (i >= lkpi_of_irq_count(pdev))
 				return (-ENXIO);
-			return ((int)LKPI_IRQ_OF(i));
+			return ((int)LKPI_IRQ_OF_DEV(lkpi_of_irq_slot(&pdev->dev),
+			    i));
 		}
 		off += strlen(&names[off]) + 1;
 	}

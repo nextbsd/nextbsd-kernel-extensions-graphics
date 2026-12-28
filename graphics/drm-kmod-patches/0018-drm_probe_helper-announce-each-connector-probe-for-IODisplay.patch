@@ -1,0 +1,91 @@
+drm_probe_helper: announce each connector probe for an IODisplay entry
+
+At the end of drm_helper_probe_single_connector_modes(), invoke a
+drm_connector_probed eventhandler with the newbus device, the
+connector's object id and name, whether the probe found a display, and
+the EDID bytes the probe left in the connector's EDID property.
+
+The kernel's IOKit graphics bridge (nextbsd/nextbsd-kernel,
+sys/dev/iokit/iokit_graphics.c) subscribes. While a connector is
+connected it keeps an IODisplay entry under the device's IOFramebuffer
+(0017), carrying IODisplayEDID as data, and retires it on disconnect.
+It publishes only when the state or the EDID changes. A display server
+then reads each display's EDID from the IORegistry, as XNU's
+WindowServer reads IODisplayEDID, instead of asking DRM to probe the
+connector again (nextbsd/nextbsd#1058).
+
+This only reports what the probe already read; it doesn't change when
+or how often DRM reads the EDID. That comes later in #1058.
+
+The caller holds mode_config.mutex, which keeps the EDID blob valid for
+the call. Only modesetting devices that have registered are announced.
+As in 0007, 0012 and 0017, the list is looked up by name at run time.
+
+Refs nextbsd/nextbsd#1058.
+
+diff --git a/drivers/gpu/drm/drm_probe_helper.c b/drivers/gpu/drm/drm_probe_helper.c
+index d9fe412..ef062b3 100644
+--- a/drivers/gpu/drm/drm_probe_helper.c
++++ b/drivers/gpu/drm/drm_probe_helper.c
+@@ -71,6 +71,50 @@ module_param_named(poll, drm_kms_helper_poll, bool, 0600);
+ MODULE_PARM_DESC(poll, "help drm kms poll");
+ #endif
+ 
++#ifdef __FreeBSD__
++#include <sys/eventhandler.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_property.h>
++
++/*
++ * NextBSD: each finished connector probe is announced to the
++ * drm_connector_probed eventhandler with the connector's state and the
++ * EDID the probe left in its EDID property. The kernel's IOKit graphics
++ * bridge (sys/dev/iokit/iokit_graphics.c, nextbsd/nextbsd#1058)
++ * subscribes and keeps an IODisplay entry with IODisplayEDID under the
++ * device's IOFramebuffer while the connector is connected, so a display
++ * server reads the EDID from the IORegistry instead of probing. It
++ * publishes only on a change. The signature is a contract with
++ * iokit_graphics.c; keep the two identical.
++ *
++ *   dev           the newbus device the driver attached to
++ *   connector_id  the DRM connector object id
++ *   name          the connector's name, "HDMI-A-1"
++ *   connected     the probe found a display
++ *   edid, len     the EDID bytes, NULL and 0 when there is none
++ */
++typedef void (*drm_connector_probed_fn)(void *, device_t, uint32_t,
++    const char *, int, const void *, size_t);
++EVENTHANDLER_DECLARE(drm_connector_probed, drm_connector_probed_fn);
++
++/* Called with mode_config.mutex held, which keeps the EDID blob. */
++static void
++drm_connector_announce_probe(struct drm_connector *connector)
++{
++	struct drm_device *dev = connector->dev;
++	const struct drm_property_blob *edid = connector->edid_blob_ptr;
++
++	if (!drm_core_check_feature(dev, DRIVER_MODESET) ||
++	    dev->dev == NULL || !dev->registered)
++		return;
++	EVENTHANDLER_INVOKE(drm_connector_probed, dev->dev->bsddev,
++	    connector->base.id, connector->name,
++	    connector->status == connector_status_connected,
++	    edid != NULL ? edid->data : NULL,
++	    edid != NULL ? edid->length : 0);
++}
++#endif
++
+ static enum drm_mode_status
+ drm_mode_validate_flag(const struct drm_display_mode *mode,
+ 		       int flags)
+@@ -703,6 +747,10 @@ exit:
+ 	drm_modeset_drop_locks(&ctx);
+ 	drm_modeset_acquire_fini(&ctx);
+ 
++#ifdef __FreeBSD__
++	drm_connector_announce_probe(connector);
++#endif
++
+ 	if (list_empty(&connector->modes))
+ 		return 0;
+ 

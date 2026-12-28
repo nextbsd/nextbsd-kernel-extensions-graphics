@@ -1,0 +1,46 @@
+linux_fb: report the fbdev buffer's departure to the platform expert
+
+E93 (nextbsd/nextbsd#1067): NextBSD framebuffer drivers report their
+framebuffer's arrival and departure to the platform expert themselves, as
+Darwin's IOFramebuffer does through setConsoleInfo(), and vt(4) is only
+the text renderer they hand the framebuffer to. nextbsd-kernel retires its
+patch 0098, which had vt_replace_backend() and vt_deallocate() send the
+console ops for every framebuffer backend.
+
+The arrival side of drmfb already lives here: __register_framebuffer()
+sends kPEDisableScreen, pre-fills the new buffer (kPERefreshBootGraphics),
+switches vt(4) without a clear, then kPEBaseAddressChange and
+kPEEnableScreen (0009, 0010, 0011). The departure went through vt(4)'s
+vt_deallocate(). Now __unregister_framebuffer() sends it, right after the
+vt(4) detach and before fb_destroy frees the buffer: kPEDisableScreen with
+the departing fb_info, so the boot spinner forgets it and stops touching
+its mapping, then kPEEnableScreen with nothing to draw on until the next
+framebuffer arrives.
+
+Invoked by name, as in 0009: a no-op on a text boot (the kernel handler
+ignores every op then) and on a kernel without the platform expert.
+
+diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
+index c8cde26..a30d5be 100644
+--- a/drivers/gpu/drm/linux_fb.c
++++ b/drivers/gpu/drm/linux_fb.c
+@@ -491,6 +491,19 @@ __unregister_framebuffer(struct linux_fb_info *fb_info)
+ 
+ 	vt_drmfb_detach(&fb_info->fbio);
+ 
++	/*
++	 * NextBSD (E93, nextbsd/nextbsd#1067): the framebuffer driver reports
++	 * its framebuffer's departure to the platform expert itself, as
++	 * Darwin's IOFramebuffer does; vt(4) no longer does it for drmfb. The
++	 * boot spinner forgets this buffer, and stops touching its mapping,
++	 * before fb_destroy frees it (kPEDisableScreen with the departing
++	 * fb_info, then kPEEnableScreen with nothing to draw on until the
++	 * next framebuffer arrives). Both are no-ops on a text boot and on a
++	 * kernel without the platform expert.
++	 */
++	pe_console_op_invoke(&fb_info->fbio, kPEDisableScreen);
++	pe_console_op_invoke(NULL, kPEEnableScreen);
++
+ 	if (fb_info->fbio.fb_fbd_dev) {
+ 		mtx_lock(&Giant);
+ 		device_delete_child(fb_info->fb_bsddev, fb_info->fbio.fb_fbd_dev);

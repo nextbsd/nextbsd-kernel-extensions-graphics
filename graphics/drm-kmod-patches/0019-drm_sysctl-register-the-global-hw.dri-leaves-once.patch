@@ -1,10 +1,10 @@
 NextBSD: register the global hw.dri leaves once, from drm.ko, not per device
 
 diff --git a/drivers/gpu/drm/drm_sysctl_freebsd.c b/drivers/gpu/drm/drm_sysctl_freebsd.c
-index f3625ef..c95416e 100644
+index f3625ef..e62ec93 100644
 --- a/drivers/gpu/drm/drm_sysctl_freebsd.c
 +++ b/drivers/gpu/drm/drm_sysctl_freebsd.c
-@@ -49,6 +49,25 @@ SYSCTL_DECL(_hw_drm);
+@@ -49,6 +49,26 @@ SYSCTL_DECL(_hw_drm);
  extern int drm_vblank_offdelay;
  extern unsigned int drm_timestamp_precision;
  
@@ -14,13 +14,14 @@ index f3625ef..c95416e 100644
 + * hw.dri.timestamp_precision under each device's own sysctl context, so the
 + * second DRM device (the Pi 5 has vc4 and v3d) failed with "can't re-use a
 + * leaf", and the globals went away with the first device's context when it
-+ * detached. hw.dri itself is already static (drm_os_freebsd.c); declared
-+ * statically beside it, the leaves are registered once when drm.ko loads and
-+ * removed when it unloads, and drm_sysctl_init() only adds hw.dri.N.
++ * detached. hw.dri.debug was a duplicate from the start: drm_print.c's
++ * module_param_named(debug, __drm_debug) already registers it statically,
++ * so it is not added at all. hw.dri itself is static (drm_os_freebsd.c);
++ * declared statically beside it, the other two are registered once when
++ * drm.ko loads and removed when it unloads, and drm_sysctl_init() only adds
++ * hw.dri.N.
 + */
 +SYSCTL_DECL(_hw_dri);
-+SYSCTL_ULONG(_hw_dri, OID_AUTO, debug, CTLFLAG_RWTUN, &__drm_debug, 0,
-+    "Enable debugging output");
 +SYSCTL_INT(_hw_dri, OID_AUTO, vblank_offdelay, CTLFLAG_RWTUN,
 +    &drm_vblank_offdelay, 0,
 +    "Delay in ms before an unused vblank interrupt is turned off");
@@ -30,7 +31,7 @@ index f3625ef..c95416e 100644
  static int	   drm_name_info DRM_SYSCTL_HANDLER_ARGS;
  static int	   drm_clients_info DRM_SYSCTL_HANDLER_ARGS;
  static int	   drm_vblank_info DRM_SYSCTL_HANDLER_ARGS;
-@@ -79,14 +98,9 @@ drm_sysctl_init(struct drm_device *dev)
+@@ -79,14 +99,9 @@ drm_sysctl_init(struct drm_device *dev)
  	info = malloc(sizeof *info, DRM_MEM_DRIVER, M_WAITOK | M_ZERO);
  	dev->sysctl = info;
  
@@ -48,7 +49,7 @@ index f3625ef..c95416e 100644
  
  	/* Find the next free slot under hw.dri */
  	i = 0;
-@@ -131,8 +145,6 @@ drm_sysctl_init(struct drm_device *dev)
+@@ -131,8 +146,6 @@ drm_sysctl_init(struct drm_device *dev)
  			return (-ENOMEM);
  		}
  	}
@@ -57,7 +58,7 @@ index f3625ef..c95416e 100644
  #ifdef notyet
  	if (dev->driver->sysctl_init != NULL)
  		dev->driver->sysctl_init(dev, &info->ctx, top);
-@@ -140,15 +152,6 @@ drm_sysctl_init(struct drm_device *dev)
+@@ -140,15 +153,6 @@ drm_sysctl_init(struct drm_device *dev)
  
  	drm_add_busid_modesetting(dev, &info->ctx, top);
  

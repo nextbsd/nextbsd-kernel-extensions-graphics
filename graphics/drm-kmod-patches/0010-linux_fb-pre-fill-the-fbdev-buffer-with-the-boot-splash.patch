@@ -9,13 +9,13 @@ black frame.
 In __register_framebuffer(), while the console is in graphics mode and
 before vt_drmfb_postswitch() queues the first commit:
 
-- if the new buffer is the one already on screen (same physical base and
-  stride as the boot framebuffer, i.e. i915 reusing the firmware
-  framebuffer at the same GGTT offset), leave it alone: it already shows
-  the splash;
-- otherwise send kPERefreshBootGraphics with the new fb_info so the kernel
-  paints the boot graphics into it, the way Darwin's console redraws into
-  the framebuffer IOFramebuffer hands it;
+- send kPERefreshBootGraphics with the new fb_info so the kernel paints
+  the boot graphics into it, the way Darwin's console redraws into the
+  framebuffer IOFramebuffer hands it. This happens even when the buffer
+  looks like the one already on screen (same physical base and stride as
+  the boot framebuffer, e.g. i915 reusing the firmware framebuffer). The
+  repaint is pixel-identical there, and graphics#149 showed the "same
+  base, skip" shortcut is wrong on Gemini Lake (nextbsd/nextbsd#1065);
 - for fbdev helpers that draw into a shadow buffer (drm_fbdev_ttm,
   drm_fbdev_shmem, ...), flush the whole screen synchronously through the
   helper's fb_dirty, so the pixels reach the scanout buffer before the
@@ -39,7 +39,7 @@ index 939a806..9d39066 100644
  
  static volatile u_int pe_screen_disabled;
  
-@@ -129,6 +130,65 @@ pe_screen_enable(struct fb_info *fb)
+@@ -129,6 +130,60 @@ pe_screen_enable(struct fb_info *fb)
  		pe_console_op_invoke(fb, kPEEnableScreen);
  }
  
@@ -68,11 +68,11 @@ index 939a806..9d39066 100644
 + * NextBSD (E19): make the new fbdev buffer show the boot splash from its
 + * first scanout, before vt_drmfb_postswitch() queues the first commit.
 + *
-+ * When the new buffer is the one already on screen (i915 reusing the
-+ * firmware framebuffer at the same GGTT offset: same physical base, same
-+ * stride), it already shows the splash and is left alone. Otherwise the
-+ * kernel paints the boot graphics into it (kPERefreshBootGraphics, Darwin's
-+ * IOFramebuffer asking the console to redraw into a new framebuffer), and
++ * The kernel paints the boot graphics into it (kPERefreshBootGraphics,
++ * Darwin's IOFramebuffer asking the console to redraw into a new
++ * framebuffer), always: a buffer at the boot framebuffer's base and stride
++ * need not show the splash (graphics#149, Gemini Lake), and where it does,
++ * the repaint is pixel-identical (nextbsd/nextbsd#1065). Then
 + * fbdev helpers that draw into a shadow buffer (drm_fbdev_ttm,
 + * drm_fbdev_shmem, ...) get a synchronous damage flush so the pixels are in
 + * the scanout buffer before the modeset shows it. The deferred damage worker
@@ -82,15 +82,10 @@ index 939a806..9d39066 100644
 +pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
 +    struct linux_fb_info *fb_info)
 +{
-+	struct fb_info *boot, *fb;
++	struct fb_info *fb;
 +	struct drm_clip_rect clip;
 +
 +	fb = &fb_info->fbio;
-+	boot = vt_main_vd_fb();
-+	if (boot != NULL && boot->fb_pbase != 0 &&
-+	    boot->fb_pbase == fb->fb_pbase && boot->fb_stride == fb->fb_stride)
-+		return;
-+
 +	pe_console_op_invoke(fb, kPERefreshBootGraphics);
 +
 +	if (fb_helper->funcs == NULL || fb_helper->funcs->fb_dirty == NULL)
@@ -105,13 +100,13 @@ index 939a806..9d39066 100644
  void
  vt_freeze_main_vd(struct apertures_struct *a)
  {
-@@ -304,13 +364,16 @@ __register_framebuffer(struct linux_fb_info *fb_info)
+@@ -304,13 +359,16 @@ __register_framebuffer(struct linux_fb_info *fb_info)
  	/*
  	 * NextBSD (E19): with the boot splash on screen, the vt(4) backend
  	 * switch is a console move, as when Darwin's IOFramebuffer takes the
 -	 * console from the booter's framebuffer: pause the spinner, switch
 +	 * console from the booter's framebuffer: pause the spinner, pre-fill
-+	 * the new buffer with the splash unless it already shows it, switch
++	 * the new buffer with the splash, switch
  	 * without clearing (vt_drmfb_inherit), point the console at the new
  	 * framebuffer, resume. In text mode none of this runs.
  	 */

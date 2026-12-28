@@ -1,0 +1,179 @@
+linux_fb: the boot splash does not come back when a display server exits
+
+pe_prefill_fbdev() (0010) paints the boot splash into the fbdev buffer so
+the takeover shows no black frame. A display server then scans out its own
+buffers and the splash stays in the fbdev buffer. When the display server
+exits at a restart or shut down, that buffer is scanned out again:
+WindowServer gives the CRTC back with the fbdev framebuffer (SETCRTC to the
+CRTC it saved at start), and lastclose restores the fbdev mode. The cube on
+grey showed again until the machine went down; on a Pi 5 through the whole
+power-off delay (nextbsd-kernel-extensions-graphics#148).
+
+The console released the splash at the display server's start
+(kPEReleaseScreen) and never repaints it, so the pixels it left must not
+come back either. linux_fb_forget_boot_picture() clears the buffer that got
+the splash to black, once, when it is about to be scanned out again after
+the release: from drm_mode_setcrtc() when the fbdev framebuffer is set, and
+from drm_client_dev_restore() at lastclose. Boot, a text boot and a text
+console drawn into the buffer later are untouched.
+
+diff --git a/drivers/gpu/drm/drm_client.c b/drivers/gpu/drm/drm_client.c
+index bfedcbf..626eb8d 100644
+--- a/drivers/gpu/drm/drm_client.c
++++ b/drivers/gpu/drm/drm_client.c
+@@ -252,6 +252,11 @@ void drm_client_dev_restore(struct drm_device *dev)
+ 	if (!drm_core_check_feature(dev, DRIVER_MODESET))
+ 		return;
+ 
++#ifdef __FreeBSD__
++	/* NextBSD (graphics#148): the fbdev restore must not show the splash. */
++	linux_fb_forget_boot_picture(dev, NULL);
++#endif
++
+ 	mutex_lock(&dev->clientlist_mutex);
+ 	list_for_each_entry(client, &dev->clientlist, list) {
+ 		if (!client->funcs || !client->funcs->restore)
+diff --git a/drivers/gpu/drm/drm_crtc.c b/drivers/gpu/drm/drm_crtc.c
+index 3488ff0..83cf7f6 100644
+--- a/drivers/gpu/drm/drm_crtc.c
++++ b/drivers/gpu/drm/drm_crtc.c
+@@ -865,6 +865,15 @@ int drm_mode_setcrtc(struct drm_device *dev, void *data,
+ 	set.num_connectors = num_connectors;
+ 	set.fb = fb;
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (graphics#148): a display server giving the CRTC back with
++	 * the fbdev framebuffer must not bring the boot splash back.
++	 */
++	if (fb != NULL)
++		linux_fb_forget_boot_picture(dev, fb);
++#endif
++
+ 	if (drm_drv_uses_atomic_modeset(dev))
+ 		ret = crtc->funcs->set_config(&set, &ctx);
+ 	else
+diff --git a/drivers/gpu/drm/drm_internal.h b/drivers/gpu/drm/drm_internal.h
+index 33b41dd..bf34e41 100644
+--- a/drivers/gpu/drm/drm_internal.h
++++ b/drivers/gpu/drm/drm_internal.h
+@@ -179,6 +179,9 @@ void drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map);
+ #ifdef __FreeBSD__
+ /* Need to find a proper way to do that */
+ int drm_sysctl_init(struct drm_device *dev);
++/* NextBSD (graphics#148), linux_fb.c; also in <drm/drm_fb_helper.h>. */
++void linux_fb_forget_boot_picture(struct drm_device *dev,
++    struct drm_framebuffer *fb);
+ int drm_sysctl_cleanup(struct drm_device *dev);
+ bool drm_dev_has_pci_parent(struct device *dev);
+ #endif
+diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
+index c8cde26..266db57 100644
+--- a/drivers/gpu/drm/linux_fb.c
++++ b/drivers/gpu/drm/linux_fb.c
+@@ -174,6 +174,12 @@ vt_main_vd_fb(void)
+ 	return (main_vd->vd_softc);
+ }
+ 
++/*
++ * The fbdev buffer pe_prefill_fbdev() painted the boot splash into, until
++ * linux_fb_forget_boot_picture() clears it; NULL otherwise.
++ */
++static struct linux_fb_info *volatile pe_splash_fb_info;
++
+ /*
+  * NextBSD (E19): make the new fbdev buffer show the boot splash from its
+  * first scanout, before vt_drmfb_postswitch() queues the first commit.
+@@ -197,6 +203,7 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
+ 
+ 	fb = &fb_info->fbio;
+ 	pe_console_op_invoke(fb, kPERefreshBootGraphics);
++	pe_splash_fb_info = fb_info;
+ 
+ 	if (fb_helper->funcs == NULL || fb_helper->funcs->fb_dirty == NULL)
+ 		return;
+@@ -207,6 +214,56 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
+ 	(void)fb_helper->funcs->fb_dirty(fb_helper, &clip);
+ }
+ 
++/*
++ * NextBSD (nextbsd-kernel-extensions-graphics#148): the boot splash ends
++ * with the boot. pe_prefill_fbdev() paints it into the fbdev buffer so the
++ * takeover shows no black frame, and a display server then scans out its
++ * own buffers, while the splash stays in the fbdev buffer, out of sight.
++ * When the display server exits (WindowServer at a restart or shut down)
++ * that buffer comes back: WindowServer gives the CRTC back with the fbdev
++ * framebuffer (drmModeSetCrtc to the CRTC it saved at start), and lastclose
++ * restores the fbdev mode. Either way the old boot picture, the cube on
++ * grey, reappeared until the machine went down (on a Pi 5 through the
++ * power-off delay). The console released the splash at the display
++ * server's start (kPEReleaseScreen) and never repaints it after that, so
++ * the pixels it left must not come back either: clear the buffer to black,
++ * the colour the console gives a screen handed back (kernel patch 0123),
++ * before it is scanned out again. Only once, only for the buffer that got
++ * the splash, and only after the release, so the boot path, a text boot
++ * and a text console drawn later into the buffer are untouched.
++ *
++ * fb: the framebuffer a SETCRTC is about to scan out (only the fbdev one
++ * counts), or NULL from lastclose. Called with the modeset locks held
++ * (setcrtc) or from lastclose. Sleeping context. A shadow-buffered fbdev
++ * gets its flush from the damage worker.
++ */
++void
++linux_fb_forget_boot_picture(struct drm_device *dev, struct drm_framebuffer *fb)
++{
++	struct drm_fb_helper *fb_helper;
++	struct linux_fb_info *info;
++	size_t len;
++
++	fb_helper = dev->fb_helper;
++	if (fb_helper == NULL || (info = fb_helper->info) == NULL ||
++	    (fb != NULL && fb != fb_helper->fb) ||
++	    pe_splash_fb_info != info || !pe_console_released())
++		return;
++	if (!atomic_cmpset_ptr((volatile uintptr_t *)&pe_splash_fb_info,
++	    (uintptr_t)info, (uintptr_t)NULL))
++		return;
++	if (info->screen_buffer == NULL)
++		return;
++	len = (size_t)info->fix.line_length * info->var.yres_virtual;
++	if (len == 0 || (info->fix.smem_len != 0 && len > info->fix.smem_len))
++		len = info->fix.smem_len;
++	memset(info->screen_buffer, 0, len);
++	if (fb_helper->funcs != NULL && fb_helper->funcs->fb_dirty != NULL)
++		drm_fb_helper_damage_area(info, 0, 0, info->var.xres,
++		    info->var.yres);
++}
++EXPORT_SYMBOL(linux_fb_forget_boot_picture);
++
+ /*
+  * NextBSD (E19): the freeze is Darwin's kPEDisableScreen. A driver that is
+  * about to disturb the framebuffer vt(4) draws on (a BAR resize, a modeset
+@@ -489,6 +546,9 @@ static int
+ __unregister_framebuffer(struct linux_fb_info *fb_info)
+ {
+ 
++	(void)atomic_cmpset_ptr((volatile uintptr_t *)&pe_splash_fb_info,
++	    (uintptr_t)fb_info, (uintptr_t)NULL);
++
+ 	vt_drmfb_detach(&fb_info->fbio);
+ 
+ 	if (fb_info->fbio.fb_fbd_dev) {
+diff --git a/include/drm/drm_fb_helper.h b/include/drm/drm_fb_helper.h
+index 7a40f62..fa14355 100644
+--- a/include/drm/drm_fb_helper.h
++++ b/include/drm/drm_fb_helper.h
+@@ -404,4 +404,13 @@ static inline void drm_fb_helper_lastclose(struct drm_device *dev)
+ }
+ #endif
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (nextbsd-kernel-extensions-graphics#148): the fbdev buffer comes
++ * back on screen after a display server; drop the boot splash it may hold.
++ */
++void linux_fb_forget_boot_picture(struct drm_device *dev,
++    struct drm_framebuffer *fb);
++#endif
++
+ #endif

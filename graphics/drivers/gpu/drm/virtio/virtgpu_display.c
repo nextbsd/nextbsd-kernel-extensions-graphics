@@ -128,8 +128,8 @@ static void virtio_gpu_crtc_mode_set_nofb(struct drm_crtc *crtc)
 	 * the picture back. Skip it: that SET_SCANOUT (in
 	 * virtio_gpu_primary_plane_update(), needs_modeset is set by
 	 * atomic_flush) moves the scanout from base's resource straight to the
-	 * new fbdev buffer, which drm-kmod patch 0010 has already filled with
-	 * the splash and which the plane update transfers first. The size comes
+	 * console's buffer (the fbdev helper's), which drm-kmod patch 0023
+	 * has already filled with the splash and flushed before this commit. The size comes
 	 * with it, so this holds even if the mode changes. Darwin's
 	 * IOFramebuffer likewise takes the booter's framebuffer over without a
 	 * blank. Every later modeset keeps upstream's behaviour.

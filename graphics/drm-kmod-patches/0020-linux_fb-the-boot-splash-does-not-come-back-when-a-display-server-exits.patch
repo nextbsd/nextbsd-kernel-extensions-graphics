@@ -1,7 +1,7 @@
 linux_fb: the boot splash does not come back when a display server exits
 
-pe_prefill_fbdev() (0010) paints the boot splash into the fbdev buffer so
-the takeover shows no black frame. A display server then scans out its own
+The console paints the boot splash into the fbdev helper's buffer before
+its first scanout (0023), so the takeover shows no black frame. A display server then scans out its own
 buffers and the splash stays in the fbdev buffer. When the display server
 exits at a restart or shut down, that buffer is scanned out again:
 WindowServer gives the CRTC back with the fbdev framebuffer (SETCRTC to the
@@ -18,12 +18,8 @@ is read for that): from drm_mode_setcrtc() when the fbdev framebuffer is
 set, and from drm_client_dev_restore() at lastclose. A client that becomes master and
 closes again before drawing (a probe at boot) leaves the splash alone, so
 the boot path, a text boot and a text console drawn into the buffer later
-are untouched.
-
-pe_console_released() also takes "server", the name nextbsd-kernel#500
-gave the state "released"; without it the E93 check in
-__register_framebuffer() (a display server that took the screen before the
-fbdev registered) never matched on a #500 kernel.
+are untouched. linux_fb_boot_picture_painted() records the buffer the
+console painted (0023 calls it).
 
 diff --git a/drivers/gpu/drm/drm_client.c b/drivers/gpu/drm/drm_client.c
 index bfedcbf..626eb8d 100644
@@ -63,77 +59,51 @@ index 3488ff0..59d4822 100644
  		ret = crtc->funcs->set_config(&set, &ctx);
  	else
 diff --git a/drivers/gpu/drm/drm_internal.h b/drivers/gpu/drm/drm_internal.h
-index 33b41dd..bf34e41 100644
+index 33b41dd..41a1585 100644
 --- a/drivers/gpu/drm/drm_internal.h
 +++ b/drivers/gpu/drm/drm_internal.h
-@@ -179,6 +179,9 @@ void drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map);
+@@ -179,6 +179,11 @@ void drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map);
  #ifdef __FreeBSD__
  /* Need to find a proper way to do that */
  int drm_sysctl_init(struct drm_device *dev);
 +/* NextBSD (graphics#148), linux_fb.c; also in <drm/drm_fb_helper.h>. */
 +void linux_fb_forget_boot_picture(struct drm_device *dev,
 +    struct drm_framebuffer *fb);
++struct linux_fb_info;
++void linux_fb_boot_picture_painted(struct linux_fb_info *info);
  int drm_sysctl_cleanup(struct drm_device *dev);
  bool drm_dev_has_pci_parent(struct device *dev);
  #endif
 diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
-index c8cde26..afa9db9 100644
+index 3da1726..484cc3c 100644
 --- a/drivers/gpu/drm/linux_fb.c
 +++ b/drivers/gpu/drm/linux_fb.c
-@@ -114,9 +114,10 @@ pe_console_graphics(void)
- 
- /*
-  * NextBSD (E93): true when a display server took the screen from the boot
-- * splash (hw.iokit.console.state "released", kPEReleaseScreen from the
-- * first DRM master). The pixels are the display server's from then on; the
-- * console does not clear or paint them. Sleeping context.
-+ * splash (hw.iokit.console.state "server", or "released" on a kernel
-+ * before nextbsd-kernel#500; kPEReleaseScreen from the first DRM master).
-+ * The pixels are the display server's from then on; the console does not
-+ * clear or paint them. Sleeping context.
-  */
- static bool
- pe_console_released(void)
-@@ -132,7 +133,8 @@ pe_console_released(void)
- 	if (error != 0 || len == 0)
- 		return (false);
- 	state[sizeof(state) - 1] = '\0';
--	return (strcmp(state, "released") == 0);
-+	/* "server" since nextbsd-kernel#500, "released" before it. */
-+	return (strcmp(state, "released") == 0 || strcmp(state, "server") == 0);
- }
- 
- /*
-@@ -174,6 +176,14 @@ vt_main_vd_fb(void)
+@@ -132,6 +132,87 @@ vt_main_vd_fb(void)
  	return (main_vd->vd_softc);
  }
  
 +/*
-+ * The fbdev buffer pe_prefill_fbdev() painted the boot splash into, until
++ * The fbdev buffer the console painted the boot splash into, until
 + * linux_fb_forget_boot_picture() clears it; NULL otherwise.
 + */
 +static struct linux_fb_info *volatile pe_splash_fb_info;
 +/* A display server has scanned out a framebuffer of its own (SETCRTC). */
 +static volatile bool pe_display_server_drew;
 +
- /*
-  * NextBSD (E19): make the new fbdev buffer show the boot splash from its
-  * first scanout, before vt_drmfb_postswitch() queues the first commit.
-@@ -197,6 +207,7 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
- 
- 	fb = &fb_info->fbio;
- 	pe_console_op_invoke(fb, kPERefreshBootGraphics);
-+	pe_splash_fb_info = fb_info;
- 
- 	if (fb_helper->funcs == NULL || fb_helper->funcs->fb_dirty == NULL)
- 		return;
-@@ -207,6 +218,68 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
- 	(void)fb_helper->funcs->fb_dirty(fb_helper, &clip);
- }
- 
++/*
++ * NextBSD (graphics#148): the console painted the boot splash into the
++ * buffer behind `info' before its first scanout, on a graphics boot. Only
++ * that buffer is ever cleared by linux_fb_forget_boot_picture().
++ */
++void
++linux_fb_boot_picture_painted(struct linux_fb_info *info)
++{
++	pe_splash_fb_info = info;
++}
++
 +/*
 + * NextBSD (nextbsd-kernel-extensions-graphics#148): the boot splash ends
-+ * with the boot. pe_prefill_fbdev() paints it into the fbdev buffer so the
++ * with the boot. The console paints it into the fbdev buffer so the
 + * takeover shows no black frame, and a display server then scans out its
 + * own buffers, while the splash stays in the fbdev buffer, out of sight.
 + * When the display server exits (WindowServer at a restart or shut down)
@@ -194,9 +164,9 @@ index c8cde26..afa9db9 100644
 +EXPORT_SYMBOL(linux_fb_forget_boot_picture);
 +
  /*
-  * NextBSD (E19): the freeze is Darwin's kPEDisableScreen. A driver that is
-  * about to disturb the framebuffer vt(4) draws on (a BAR resize, a modeset
-@@ -489,6 +562,9 @@ static int
+  * NextBSD (E93): true when [base, base + size) holds the framebuffer vt(4)
+  * draws on and the console is in graphics mode: the device that owns that
+@@ -319,6 +400,9 @@ static int
  __unregister_framebuffer(struct linux_fb_info *fb_info)
  {
  
@@ -207,10 +177,10 @@ index c8cde26..afa9db9 100644
  
  	if (fb_info->fbio.fb_fbd_dev) {
 diff --git a/include/drm/drm_fb_helper.h b/include/drm/drm_fb_helper.h
-index 7a40f62..fa14355 100644
+index 7a40f62..7c67fa5 100644
 --- a/include/drm/drm_fb_helper.h
 +++ b/include/drm/drm_fb_helper.h
-@@ -404,4 +404,13 @@ static inline void drm_fb_helper_lastclose(struct drm_device *dev)
+@@ -404,4 +404,15 @@ static inline void drm_fb_helper_lastclose(struct drm_device *dev)
  }
  #endif
  
@@ -221,6 +191,8 @@ index 7a40f62..fa14355 100644
 + */
 +void linux_fb_forget_boot_picture(struct drm_device *dev,
 +    struct drm_framebuffer *fb);
++struct linux_fb_info;
++void linux_fb_boot_picture_painted(struct linux_fb_info *info);
 +#endif
 +
  #endif

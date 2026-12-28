@@ -17,6 +17,9 @@ one call each:
   given, as a backstop for drivers that register theirs before their
   fbdev setup. Checked before the freeze, which hides the boot
   framebuffer.
+- linux_fb.c's vt_main_vd_fb() and pe_console_graphics() (the framebuffer
+  vt(4) draws on, and whether the boot graphics own the screen) come with
+  this patch.
 
 Callers in drm-kmod:
 
@@ -115,7 +118,7 @@ index e8ba75c..55b5b14 100644
  drm_client_boot_mode_lookup(struct drm_device *dev, unsigned int *width,
      unsigned int *height)
 diff --git a/drivers/gpu/drm/drm_os_freebsd.c b/drivers/gpu/drm/drm_os_freebsd.c
-index 7e4e91c..0a9d700 100644
+index b7f6bba..8a974fc 100644
 --- a/drivers/gpu/drm/drm_os_freebsd.c
 +++ b/drivers/gpu/drm/drm_os_freebsd.c
 @@ -8,6 +8,7 @@ __FBSDID("$FreeBSD$");
@@ -134,25 +137,8 @@ index 7e4e91c..0a9d700 100644
  #undef fb_info
  #undef cdev
  
-@@ -88,6 +90,16 @@ __register_fictitious_range(struct drm_device *ddev, vm_paddr_t base,
- 	MPASS(base != 0);
- 	MPASS(size != 0);
- 
-+	/*
-+	 * NextBSD (E93): the device whose aperture holds the framebuffer on
-+	 * screen took over the boot display, so its in-kernel clients keep
-+	 * the booter's mode (drm_client_adopt_boot_console()). Checked before
-+	 * the freeze, which is what would hide the boot framebuffer. Does
-+	 * nothing on a text boot.
-+	 */
-+	if (vt_main_vd_within(base, size))
-+		(void)drm_client_adopt_boot_console(ddev);
-+
- 	if (freeze) {
- 		ap = alloc_apertures(1);
- 		ap->ranges[0].base = base;
-@@ -110,6 +122,38 @@ __register_fictitious_range(struct drm_device *ddev, vm_paddr_t base,
- 	return (ret);
+@@ -78,6 +80,38 @@ sysctl_pci_id(SYSCTL_HANDLER_ARGS)
+ 	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
  }
  
 +/**
@@ -190,20 +176,37 @@ index 7e4e91c..0a9d700 100644
  int
  register_fictitious_range(struct drm_device *ddev, vm_paddr_t base, size_t size)
  {
+@@ -87,6 +121,16 @@ register_fictitious_range(struct drm_device *ddev, vm_paddr_t base, size_t size)
+ 	MPASS(base != 0);
+ 	MPASS(size != 0);
+ 
++	/*
++	 * NextBSD (E93): the device whose aperture holds the framebuffer on
++	 * screen took over the boot display, so its in-kernel clients keep
++	 * the booter's mode (drm_client_adopt_boot_console()). Checked before
++	 * the freeze, which is what would hide the boot framebuffer. Does
++	 * nothing on a text boot.
++	 */
++	if (vt_main_vd_within(base, size))
++		(void)drm_client_adopt_boot_console(ddev);
++
+ 	ap = alloc_apertures(1);
+ 	ap->ranges[0].base = base;
+ 	ap->ranges[0].size = size;
 diff --git a/drivers/gpu/drm/drm_os_freebsd.h b/drivers/gpu/drm/drm_os_freebsd.h
-index f2b97a2..6cb606d 100644
+index 3ff742c..fccff11 100644
 --- a/drivers/gpu/drm/drm_os_freebsd.h
 +++ b/drivers/gpu/drm/drm_os_freebsd.h
-@@ -38,6 +38,7 @@ void cancel_reset_debug_log(void);
+@@ -37,6 +37,7 @@ void cancel_reset_debug_log(void);
+ 
  void vt_freeze_main_vd(struct apertures_struct *a);
  void vt_unfreeze_main_vd(void);
- bool vt_main_vd_keeps_scanout(vm_paddr_t base);
 +bool vt_main_vd_within(vm_paddr_t base, size_t size);
  
  struct drm_device;
  int register_fictitious_range(struct drm_device *ddev, vm_paddr_t start, vm_paddr_t end);
 diff --git a/drivers/gpu/drm/i915/display/intel_fbdev.c b/drivers/gpu/drm/i915/display/intel_fbdev.c
-index e21e164..fef3dee 100644
+index 90d3444..e0af6b9 100644
 --- a/drivers/gpu/drm/i915/display/intel_fbdev.c
 +++ b/drivers/gpu/drm/i915/display/intel_fbdev.c
 @@ -37,6 +37,7 @@
@@ -214,7 +217,7 @@ index e21e164..fef3dee 100644
  #include <drm/drm_crtc.h>
  #include <drm/drm_crtc_helper.h>
  #include <drm/drm_fb_helper.h>
-@@ -697,9 +698,16 @@ void intel_fbdev_setup(struct drm_i915_private *i915)
+@@ -687,9 +688,16 @@ void intel_fbdev_setup(struct drm_i915_private *i915)
  	i915->display.fbdev.fbdev = ifbdev;
  	INIT_WORK(&i915->display.fbdev.suspend_work, intel_fbdev_suspend_worker);
  	mutex_init(&ifbdev->hpd_lock);
@@ -234,13 +237,64 @@ index e21e164..fef3dee 100644
  
  	ret = drm_client_init(dev, &ifbdev->helper.client, "intel-fbdev",
 diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
-index 22a5135..bbcc2cf 100644
+index 10d3455..3da1726 100644
 --- a/drivers/gpu/drm/linux_fb.c
 +++ b/drivers/gpu/drm/linux_fb.c
-@@ -237,6 +237,23 @@ vt_freeze_main_vd(struct apertures_struct *a)
-  * through the driver's init; no freeze is needed. Text mode keeps the
-  * freeze, so -v boots are unchanged.
-  */
+@@ -37,6 +37,7 @@ __FBSDID("$FreeBSD$");
+ #include <sys/systm.h>
+ #include <sys/sx.h>
+ #include <sys/fbio.h>
++#include <sys/sysctl.h>
+ 
+ #include <dev/vt/vt.h>
+ #include "vt_drmfb.h"
+@@ -88,6 +89,66 @@ vt_freeze_main_vd(struct apertures_struct *a)
+ 	}
+ }
+ 
++/*
++ * NextBSD (E93): true while the platform expert owns the console in
++ * graphics mode (hw.iokit.console.state "graphics" or "paused", read
++ * through the sysctl so nothing links). Any error, i.e. a kernel without
++ * the platform expert, means text. Sleeping context.
++ */
++static bool
++pe_console_graphics(void)
++{
++	char state[16];
++	size_t len;
++	int error;
++
++	len = sizeof(state);
++	error = kernel_sysctlbyname(curthread,
++	    __DECONST(char *, "hw.iokit.console.state"), state, &len, NULL, 0,
++	    NULL, 0);
++	if (error != 0 || len == 0)
++		return (false);
++	state[sizeof(state) - 1] = '\0';
++	return (strcmp(state, "graphics") == 0 || strcmp(state, "paused") == 0);
++}
++
++/*
++ * The framebuffer vt(4) is drawing on now, when its softc is known to be a
++ * struct fb_info (the same list as vt_freeze_main_vd()); else NULL.
++ */
++static struct fb_info *
++vt_main_vd_fb(void)
++{
++	const char *name;
++
++	if (main_vd == NULL || main_vd->vd_driver == NULL ||
++	    main_vd->vd_softc == NULL)
++		return (NULL);
++	name = main_vd->vd_driver->vd_name;
++	if (strcmp(name, "efifb") != 0 && strcmp(name, "vbefb") != 0 &&
++	    strcmp(name, "ofwfb") != 0 && strcmp(name, "fb") != 0 &&
++	    strcmp(name, "drmfb") != 0)
++		return (NULL);
++	return (main_vd->vd_softc);
++}
++
 +/*
 + * NextBSD (E93): true when [base, base + size) holds the framebuffer vt(4)
 + * draws on and the console is in graphics mode: the device that owns that
@@ -258,8 +312,8 @@ index 22a5135..bbcc2cf 100644
 +	    fb->fb_pbase - base < size && pe_console_graphics());
 +}
 +
- bool
- vt_main_vd_keeps_scanout(vm_paddr_t base)
+ void
+ vt_unfreeze_main_vd(void)
  {
 diff --git a/drivers/gpu/drm/radeon/radeon_fbdev.c b/drivers/gpu/drm/radeon/radeon_fbdev.c
 index d722e42..56a9622 100644

@@ -7,24 +7,64 @@ the text renderer they hand the framebuffer to. nextbsd-kernel retires its
 patch 0098, which had vt_replace_backend() and vt_deallocate() send the
 console ops for every framebuffer backend.
 
-The arrival side of drmfb already lives here: __register_framebuffer()
-sends kPEDisableScreen, pre-fills the new buffer (kPERefreshBootGraphics),
-switches vt(4) without a clear, then kPEBaseAddressChange and
-kPEEnableScreen (0009, 0010, 0011). The departure went through vt(4)'s
-vt_deallocate(). Now __unregister_framebuffer() sends it, right after the
+The arrival side is the console's mode match (0023). The departure went
+through vt(4)'s vt_deallocate(). Now __unregister_framebuffer() sends it, right after the
 vt(4) detach and before fb_destroy frees the buffer: kPEDisableScreen with
 the departing fb_info, so the boot spinner forgets it and stops touching
 its mapping, then kPEEnableScreen with nothing to draw on until the next
 framebuffer arrives.
 
-Invoked by name, as in 0009: a no-op on a text boot (the kernel handler
+Invoked by name, as in patch 0007 (the eventhandler's typedef and the op
+values repeat nextbsd-kernel's <sys/pexpert.h>): a no-op on a text boot (the kernel handler
 ignores every op then) and on a kernel without the platform expert.
 
 diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
-index c8cde26..a30d5be 100644
+index 484cc3c..bad7337 100644
 --- a/drivers/gpu/drm/linux_fb.c
 +++ b/drivers/gpu/drm/linux_fb.c
-@@ -491,6 +491,19 @@ __unregister_framebuffer(struct linux_fb_info *fb_info)
+@@ -37,6 +37,7 @@ __FBSDID("$FreeBSD$");
+ #include <sys/systm.h>
+ #include <sys/sx.h>
+ #include <sys/fbio.h>
++#include <sys/eventhandler.h>
+ #include <sys/sysctl.h>
+ 
+ #include <dev/vt/vt.h>
+@@ -57,6 +58,33 @@ extern struct vt_device *main_vd;
+ 
+ static int __unregister_framebuffer(struct linux_fb_info *fb_info);
+ 
++/*
++ * NextBSD (E93): the platform expert's console ops, Darwin's
++ * IOFramebuffer setConsoleInfo() -> PE_initialize_console().
++ *
++ * The kernel side lives in nextbsd-kernel (sys/sys/pexpert.h,
++ * sys/dev/iokit/iokit_platform.c). drm.ko links nothing from it: the
++ * eventhandler is invoked BY NAME, the same contract as patch 0007 and
++ * sys/dev/iokit/iokit_drm.c. EVENTHANDLER_INVOKE looks the list up at run
++ * time, so drm.ko still loads, and every op is a no-op, on a kernel without
++ * the platform expert. The typedef, the EVENTHANDLER_DECLARE line and the op
++ * values (xnu's) repeat <sys/pexpert.h> exactly; keep both sides identical.
++ *
++ *   fb  the FreeBSD struct fb_info the op is about, or NULL where the
++ *       kernel allows it.
++ */
++typedef void (*pe_console_op_fn)(void *, struct fb_info *, int);
++EVENTHANDLER_DECLARE(pe_console_op, pe_console_op_fn);
++
++#define	kPEEnableScreen		6
++#define	kPEDisableScreen	7
++
++static void
++pe_console_op_invoke(struct fb_info *fb, int op)
++{
++	EVENTHANDLER_INVOKE(pe_console_op, fb, op);
++}
++
+ void
+ vt_freeze_main_vd(struct apertures_struct *a)
+ {
+@@ -405,6 +433,19 @@ __unregister_framebuffer(struct linux_fb_info *fb_info)
  
  	vt_drmfb_detach(&fb_info->fbio);
  

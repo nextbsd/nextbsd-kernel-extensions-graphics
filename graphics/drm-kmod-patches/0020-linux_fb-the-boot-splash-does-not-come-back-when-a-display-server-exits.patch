@@ -13,12 +13,17 @@ The console released the splash at the display server's start
 (kPEReleaseScreen) and never repaints it, so the pixels it left must not
 come back either. linux_fb_forget_boot_picture() clears the buffer that got
 the splash to black, once, when it is about to be scanned out again after
-the release and after a display server has put a picture of its own on
-screen: from drm_mode_setcrtc() when the fbdev framebuffer is set, and from
+a display server has put a picture of its own on screen, which no console
+state name has to tell: from drm_mode_setcrtc() when the fbdev framebuffer is set, and from
 drm_client_dev_restore() at lastclose. A client that becomes master and
 closes again before drawing (a probe at boot) leaves the splash alone, so
 the boot path, a text boot and a text console drawn into the buffer later
 are untouched.
+
+pe_console_released() also takes "server", the name nextbsd-kernel#500
+gave the state "released"; without it the E93 check in
+__register_framebuffer() (a display server that took the screen before the
+fbdev registered) never matched on a #500 kernel.
 
 diff --git a/drivers/gpu/drm/drm_client.c b/drivers/gpu/drm/drm_client.c
 index bfedcbf..626eb8d 100644
@@ -72,10 +77,34 @@ index 33b41dd..bf34e41 100644
  bool drm_dev_has_pci_parent(struct device *dev);
  #endif
 diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
-index c8cde26..08ad47d 100644
+index c8cde26..afa9db9 100644
 --- a/drivers/gpu/drm/linux_fb.c
 +++ b/drivers/gpu/drm/linux_fb.c
-@@ -174,6 +174,14 @@ vt_main_vd_fb(void)
+@@ -114,9 +114,10 @@ pe_console_graphics(void)
+ 
+ /*
+  * NextBSD (E93): true when a display server took the screen from the boot
+- * splash (hw.iokit.console.state "released", kPEReleaseScreen from the
+- * first DRM master). The pixels are the display server's from then on; the
+- * console does not clear or paint them. Sleeping context.
++ * splash (hw.iokit.console.state "server", or "released" on a kernel
++ * before nextbsd-kernel#500; kPEReleaseScreen from the first DRM master).
++ * The pixels are the display server's from then on; the console does not
++ * clear or paint them. Sleeping context.
+  */
+ static bool
+ pe_console_released(void)
+@@ -132,7 +133,8 @@ pe_console_released(void)
+ 	if (error != 0 || len == 0)
+ 		return (false);
+ 	state[sizeof(state) - 1] = '\0';
+-	return (strcmp(state, "released") == 0);
++	/* "server" since nextbsd-kernel#500, "released" before it. */
++	return (strcmp(state, "released") == 0 || strcmp(state, "server") == 0);
+ }
+ 
+ /*
+@@ -174,6 +176,14 @@ vt_main_vd_fb(void)
  	return (main_vd->vd_softc);
  }
  
@@ -90,7 +119,7 @@ index c8cde26..08ad47d 100644
  /*
   * NextBSD (E19): make the new fbdev buffer show the boot splash from its
   * first scanout, before vt_drmfb_postswitch() queues the first commit.
-@@ -197,6 +205,7 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
+@@ -197,6 +207,7 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
  
  	fb = &fb_info->fbio;
  	pe_console_op_invoke(fb, kPERefreshBootGraphics);
@@ -98,7 +127,7 @@ index c8cde26..08ad47d 100644
  
  	if (fb_helper->funcs == NULL || fb_helper->funcs->fb_dirty == NULL)
  		return;
-@@ -207,6 +216,66 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
+@@ -207,6 +218,68 @@ pe_prefill_fbdev(struct drm_fb_helper *fb_helper,
  	(void)fb_helper->funcs->fb_dirty(fb_helper, &clip);
  }
  
@@ -117,8 +146,11 @@ index c8cde26..08ad47d 100644
 + * the pixels it left must not come back either: clear the buffer to black,
 + * the colour the console gives a screen handed back (kernel patch 0123),
 + * before it is scanned out again. Only once, only for the buffer that got
-+ * the splash, only after the release, and only once a display server has
-+ * put a picture of its own on screen: a client that becomes DRM master
++ * the splash (a graphics boot: text boots never pre-fill), and only once a
++ * display server has put a picture of its own on screen, which also means
++ * the console released the splash; no console state is read, so this
++ * holds whatever names nextbsd-kernel gives its states (#500 replaced
++ * "released" with "server"): a client that becomes DRM master
 + * and closes again before drawing anything (a probe) leaves the splash on
 + * screen, and lastclose then must not turn it black. The boot path, a text
 + * boot and a text console drawn later into the buffer are untouched.
@@ -144,8 +176,7 @@ index c8cde26..08ad47d 100644
 +			pe_display_server_drew = true;
 +		return;
 +	}
-+	if (pe_splash_fb_info != info || !pe_display_server_drew ||
-+	    !pe_console_released())
++	if (pe_splash_fb_info != info || !pe_display_server_drew)
 +		return;
 +	if (!atomic_cmpset_ptr((volatile uintptr_t *)&pe_splash_fb_info,
 +	    (uintptr_t)info, (uintptr_t)NULL))
@@ -165,7 +196,7 @@ index c8cde26..08ad47d 100644
  /*
   * NextBSD (E19): the freeze is Darwin's kPEDisableScreen. A driver that is
   * about to disturb the framebuffer vt(4) draws on (a BAR resize, a modeset
-@@ -489,6 +558,9 @@ static int
+@@ -489,6 +562,9 @@ static int
  __unregister_framebuffer(struct linux_fb_info *fb_info)
  {
  

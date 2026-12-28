@@ -1,0 +1,1122 @@
+drm_iofb: one IOFramebuffer per active CRTC; no polling or client re-probe in graphics mode
+
+E93 (nextbsd/nextbsd#1060), nextbsd-kernel-extensions-graphics#131: the
+generic drm-kmod -> IOFramebuffer bridge. On XNU each head of a GPU is an
+IOFramebuffer whose driver implements the family's methods; the family
+handles connect changes. drm.ko now is that driver for every DRM device
+that does modesetting (new drivers/gpu/drm/drm_iofb_freebsd.c):
+
+- One IOFramebuffer per active CRTC, registered with nextbsd-kernel's
+  IOFramebuffer family (sys/dev/iokit/iokit_graphics.c) once the CRTC is
+  active: after the driver's optional adopt_boot_mode() hook read the
+  booter's scanout out, or after the first commit that lights it. It is
+  retired when the CRTC goes off and when the device unregisters. Named
+  "<driver>fb@<crtc>" ("bochs-drmfb@0"), under the GPU's newbus node next
+  to cardN.
+- Its ops: current mode, pixel information (the primary plane's buffer),
+  the modes and connection of the connector driving the CRTC, and the
+  EDID from that connector. They read a snapshot that a work item takes
+  under the modeset locks after drm_dev_register(), after a commit that
+  changes a CRTC's mode, activity or buffer layout (not page flips), after
+  a legacy modeset and after each connector probe. The getters take only
+  a spin lock, so the family's lock never waits on a DRM lock.
+- The hotplug hook (drm_sysfs's connection events) only increments the
+  connect counter of each of the device's entries. The family sends
+  kIOMessageServiceIsSuspended and waits for the display server's
+  acknowledgement (nextbsd/nextbsd#1066).
+- drm_iofb_set_adopt_boot_mode(dev, fn): a driver's optional
+  adopt_boot_mode() hook, run once at the end of drm_dev_register() on a
+  graphics boot. Returning 0 means the CRTC state describes the running
+  display, so the IOFramebuffer appears before any commit. No driver
+  fills it in yet; the per-driver E93 tickets do. It is kept in the
+  bridge's own state, not in struct drm_driver, so the layout of
+  drm_driver (and of nvidia-drm built elsewhere) doesn't change.
+- Graphics mode (hw.iokit.console.state graphics, paused, server or
+  released when drm.ko loads): the output poll doesn't run while a display
+  is connected (drm_probe_helper.c), and the fbdev client doesn't re-probe
+  or re-modeset on hotplug or at lastclose (drm_fb_helper.c). With no
+  display connected the poll runs as upstream's, so a monitor on a
+  connector without HPD is still found; a deferred fbdev setup (no display
+  at boot) still runs. A text boot keeps upstream behaviour.
+
+Not retired: fbdev emulation stays on in graphics mode, and patches
+0009-0011 stay. The console (the boot splash and, on a text console, vt)
+still moves to the DRM device through the fbdev buffer at fbdev
+registration; the bridge publishes the IOFramebuffer but gives the
+platform expert no scanout buffer to draw into. Retiring them needs the
+console to follow the IOFramebuffer itself (setConsoleInfo() from the
+bridge with a kernel mapping of the CRTC's scanout), listed on #131.
+
+The kernel is reached only by name: iofb_bridge_register,
+iofb_bridge_unregister and iofb_bridge_connect_change (nextbsd-kernel
+PR #505), with the struct iofb_ops layout repeated from iokit_graphics.h.
+On a kernel without them every invoke is a no-op and no entry appears.
+
+Refs nextbsd-kernel-extensions-graphics#131, nextbsd/nextbsd#1066.
+
+diff --git a/drivers/gpu/drm/drm_atomic_helper.c b/drivers/gpu/drm/drm_atomic_helper.c
+index 40e4e1b..77ccb62 100644
+--- a/drivers/gpu/drm/drm_atomic_helper.c
++++ b/drivers/gpu/drm/drm_atomic_helper.c
+@@ -45,6 +45,10 @@
+ #include <drm/drm_writeback.h>
+ 
+ #include "drm_crtc_helper_internal.h"
++
++#ifdef __FreeBSD__
++#include <drm/drm_iofb.h>
++#endif
+ #include "drm_crtc_internal.h"
+ 
+ /**
+@@ -2523,6 +2527,15 @@ void drm_atomic_helper_commit_hw_done(struct drm_atomic_state *old_state)
+ 	struct drm_crtc_commit *commit;
+ 	int i;
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (graphics#131): a commit that changed what a CRTC's
++	 * IOFramebuffer shows reconciles it. Before the loop: the new states
++	 * are not to be touched once hw_done completes.
++	 */
++	drm_iofb_commit_done(old_state);
++#endif
++
+ 	for_each_oldnew_crtc_in_state(old_state, crtc, old_crtc_state, new_crtc_state, i) {
+ 		commit = new_crtc_state->commit;
+ 		if (!commit)
+diff --git a/drivers/gpu/drm/drm_crtc.c b/drivers/gpu/drm/drm_crtc.c
+index 59d4822..1371a53 100644
+--- a/drivers/gpu/drm/drm_crtc.c
++++ b/drivers/gpu/drm/drm_crtc.c
+@@ -52,6 +52,10 @@
+ #include "drm_crtc_internal.h"
+ #include "drm_internal.h"
+ 
++#ifdef __FreeBSD__
++#include <drm/drm_iofb.h>
++#endif
++
+ /**
+  * DOC: overview
+  *
+@@ -611,6 +615,10 @@ static int __drm_mode_set_config_internal(struct drm_mode_set *set,
+ 
+ 		plane->crtc = fb ? crtc : NULL;
+ 		plane->fb = fb;
++#ifdef __FreeBSD__
++		/* NextBSD (graphics#131): legacy modeset, reconcile. */
++		drm_iofb_state_changed(crtc->dev);
++#endif
+ 	}
+ 
+ 	drm_for_each_crtc(tmp, crtc->dev) {
+diff --git a/drivers/gpu/drm/drm_drv.c b/drivers/gpu/drm/drm_drv.c
+index 8b2991b..488e39a 100644
+--- a/drivers/gpu/drm/drm_drv.c
++++ b/drivers/gpu/drm/drm_drv.c
+@@ -51,6 +51,10 @@
+ #include "drm_crtc_internal.h"
+ #include "drm_internal.h"
+ 
++#ifdef __FreeBSD__
++#include <drm/drm_iofb.h>
++#endif
++
+ #ifdef __FreeBSD__
+ #include <sys/eventhandler.h>
+ 
+@@ -1044,6 +1048,8 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
+ 		EVENTHANDLER_INVOKE(drm_kms_registered, drm_dev_bsddev(dev),
+ 		    dev->primary->index, dev_name(dev->primary->kdev),
+ 		    driver->name);
++	/* NextBSD (graphics#131): an IOFramebuffer per active CRTC. */
++	drm_iofb_dev_registered(dev);
+ #endif
+ 
+ 	DRM_INFO("Initialized %s %d.%d.%d for %s on minor %d\n",
+@@ -1088,6 +1094,8 @@ EXPORT_SYMBOL(drm_dev_register);
+ void drm_dev_unregister(struct drm_device *dev)
+ {
+ #ifdef __FreeBSD__
++	if (dev->registered)
++		drm_iofb_dev_unregistered(dev);
+ 	if (dev->registered && drm_kms_announced(dev))
+ 		EVENTHANDLER_INVOKE(drm_kms_unregistered, drm_dev_bsddev(dev),
+ 		    dev->primary->index, dev_name(dev->primary->kdev),
+diff --git a/drivers/gpu/drm/drm_fb_helper.c b/drivers/gpu/drm/drm_fb_helper.c
+index fbc7108..db2533f 100644
+--- a/drivers/gpu/drm/drm_fb_helper.c
++++ b/drivers/gpu/drm/drm_fb_helper.c
+@@ -44,6 +44,10 @@
+ #include "drm_internal.h"
+ #include "drm_crtc_internal.h"
+ 
++#ifdef __FreeBSD__
++#include <drm/drm_iofb.h>
++#endif
++
+ #ifdef __FreeBSD__
+ #define register_framebuffer linux_register_framebuffer
+ #define unregister_framebuffer linux_unregister_framebuffer
+@@ -1977,6 +1981,20 @@ int drm_fb_helper_hotplug_event(struct drm_fb_helper *fb_helper)
+ 		return err;
+ 	}
+ 
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (graphics#131, E93): on a graphics boot the fbdev client
++	 * doesn't re-probe or re-modeset on hotplug, now or at lastclose
++	 * (delayed_hotplug): the display server does, when the
++	 * IOFramebuffer's connect change tells it. A deferred setup (no
++	 * display at boot) still runs above.
++	 */
++	if (fb_helper->fb != NULL && drm_iofb_graphics_boot()) {
++		mutex_unlock(&fb_helper->lock);
++		return 0;
++	}
++#endif
++
+ 	if (!fb_helper->fb || !drm_master_internal_acquire(fb_helper->dev)) {
+ 		fb_helper->delayed_hotplug = true;
+ 		mutex_unlock(&fb_helper->lock);
+diff --git a/drivers/gpu/drm/drm_iofb_freebsd.c b/drivers/gpu/drm/drm_iofb_freebsd.c
+new file mode 100644
+index 0000000..7d8d25b
+--- /dev/null
++++ b/drivers/gpu/drm/drm_iofb_freebsd.c
+@@ -0,0 +1,766 @@
++// SPDX-License-Identifier: MIT
++/*
++ * NextBSD: the drm-kmod -> IOFramebuffer bridge
++ * (nextbsd-kernel-extensions-graphics#131, E93 nextbsd/nextbsd#1060).
++ *
++ * On XNU each head of a GPU is an IOFramebuffer: the driver implements
++ * IOFramebuffer's methods (current mode, pixel information, modes,
++ * connection, EDID, ...) and the family does the rest, connect changes
++ * included. This file makes drm.ko that driver for every DRM device that
++ * does modesetting: one IOFramebuffer per active CRTC, registered with the
++ * kernel's IOFramebuffer family (nextbsd-kernel sys/dev/iokit/
++ * iokit_graphics.c, nextbsd/nextbsd#1066).
++ *
++ * Contract. drm.ko links nothing from the kernel. It reaches the family
++ * through three eventhandlers it invokes BY NAME, as patches 0007, 0009,
++ * 0017 and 0018 do: iofb_bridge_register, iofb_bridge_unregister and
++ * iofb_bridge_connect_change. The typedefs below and the struct iofb_ops
++ * layout repeat nextbsd-kernel's iokit_graphics.{c,h} exactly; keep both
++ * sides identical. On a kernel without them every invoke is a no-op and no
++ * entry appears.
++ *
++ * When. A CRTC gets its IOFramebuffer once it is active: after the
++ * driver's optional adopt_boot_mode() hook read the booter's scanout out
++ * (drm_iofb_set_adopt_boot_mode()), or after its first commit that lights
++ * it (the fbdev client's on a normal boot). It is retired when the CRTC is
++ * switched off and when the device unregisters. Reconciling runs in a work
++ * item, scheduled at drm_dev_register(), after a commit that changes a
++ * CRTC's mode, activity or scanout layout (not on page flips), and after
++ * each connector probe.
++ *
++ * What the entry shows. A snapshot taken by that work item under the
++ * modeset locks: the CRTC's mode, the primary plane's framebuffer layout,
++ * the modes and connection of the connector driving it and the EDID it
++ * read. The getters copy from the snapshot under a spin lock only, so the
++ * family's sx lock (held across the getters) never waits on a DRM lock.
++ * Register and unregister run with no DRM lock held.
++ *
++ * Hotplug. drm_sysfs's hotplug events only increment each entry's connect
++ * counter (iofb_bridge_connect_change); the family then sends
++ * kIOMessageServiceIsSuspended and waits for the display server's
++ * acknowledgement. Nothing is probed here.
++ *
++ * Graphics mode. drm_iofb_graphics_boot() is true on a graphical boot
++ * (hw.iokit.console.state "graphics", "paused", "server" or "released"
++ * when drm.ko loads). Then the output poll stops while a display is
++ * connected (drm_probe_helper.c), and the fbdev client doesn't re-probe
++ * and re-modeset on hotplug (drm_fb_helper.c): the display server does
++ * that, as on XNU.
++ *
++ * Nothing here prints.
++ */
++
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_atomic.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_device.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_encoder.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_iofb.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_modeset_lock.h>
++#include <drm/drm_plane.h>
++#include <drm/drm_property.h>
++
++#include <sys/eventhandler.h>
++#include <sys/sysctl.h>		/* kernel_sysctlbyname() */
++
++/* ---- the contract with nextbsd-kernel's iokit_graphics.{c,h} ---- */
++
++struct iofb_mode {
++	uint32_t	id;		/* IODisplayModeID, nonzero */
++	uint32_t	width;
++	uint32_t	height;
++	uint32_t	refresh;	/* 16.16 Hz; 0 unknown */
++	uint32_t	flags;		/* kDisplayMode* flags */
++};
++
++struct iofb_pixel_info {
++	uint32_t	bytes_per_row;
++	uint32_t	bits_per_pixel;
++	uint32_t	width;
++	uint32_t	height;
++	uint32_t	scale;
++	char		pixel_format[64];
++};
++
++struct iofb_ops {
++	int	(*get_current_mode)(void *sc, struct iofb_mode *mode);
++	int	(*get_pixel_info)(void *sc, struct iofb_pixel_info *pi);
++	int	(*get_aperture)(void *sc, uint64_t *base, uint64_t *len);
++	int	(*get_modes)(void *sc, struct iofb_mode *modes, u_int max,
++		    u_int *count);
++	int	(*get_connection)(void *sc, bool *connected);
++	int	(*get_edid)(void *sc, void *buf, size_t *len);
++	int	(*set_mode)(void *sc, uint32_t mode_id);
++	int	(*set_power)(void *sc, int state);
++};
++
++typedef void (*iofb_bridge_register_fn)(void *, device_t, const char *,
++    const char *, int, int, const struct iofb_ops *, void *, void **);
++typedef void (*iofb_bridge_unregister_fn)(void *, void *);
++typedef void (*iofb_bridge_connect_change_fn)(void *, void *);
++EVENTHANDLER_DECLARE(iofb_bridge_register, iofb_bridge_register_fn);
++EVENTHANDLER_DECLARE(iofb_bridge_unregister, iofb_bridge_unregister_fn);
++EVENTHANDLER_DECLARE(iofb_bridge_connect_change,
++    iofb_bridge_connect_change_fn);
++
++/* IOGraphicsTypes.h */
++#define	kDisplayModeValidFlag		0x00000001
++#define	kDisplayModeSafeFlag		0x00000002
++#define	kDisplayModeDefaultFlag		0x00000004
++#define	kDisplayModeInterlacedFlag	0x00000040
++
++/* The current mode's id when the connector doesn't list it. */
++#define	DRM_IOFB_MODE_UNLISTED		0x00010000
++
++#define	DRM_IOFB_MODES_MAX		64
++#define	DRM_IOFB_EDID_MAX		32768
++
++/* ---- state ---- */
++
++/* What one CRTC's IOFramebuffer shows; copied whole by the work item. */
++struct drm_iofb_snap {
++	bool			active;
++	bool			have_pi;
++	bool			have_conn;
++	bool			connected;
++	struct iofb_mode	cur;
++	struct iofb_pixel_info	pi;
++	u_int			nmodes;		/* how many there are */
++	struct iofb_mode	modes[DRM_IOFB_MODES_MAX];
++	void			*edid;		/* kmalloc'd, or NULL */
++	size_t			edid_len;
++};
++
++struct drm_iofb_dev;
++
++struct drm_iofb_crtc {
++	struct drm_iofb_dev	*bdev;
++	unsigned int		index;
++	void			*handle;	/* the kernel's entry; reg_lock */
++	struct drm_iofb_snap	snap;		/* snap_lock */
++};
++
++struct drm_iofb_dev {
++	struct list_head	link;		/* drm_iofb_list */
++	struct drm_device	*dev;
++	int			(*adopt)(struct drm_device *);
++	bool			registered;	/* drm_dev_register() done */
++	struct work_struct	work;
++	struct mutex		reg_lock;	/* the handles */
++	spinlock_t		snap_lock;	/* the snapshots */
++	unsigned int		ncrtc;
++	struct drm_iofb_crtc	*crtcs;
++};
++
++static LIST_HEAD(drm_iofb_list);
++static DEFINE_MUTEX(drm_iofb_list_lock);
++
++/* ---- graphics mode ---- */
++
++static int drm_iofb_graphics = -1;	/* -1: not read yet */
++
++static bool
++drm_iofb_read_graphics(void)
++{
++	char state[16];
++	size_t len;
++	int error;
++
++	len = sizeof(state);
++	error = kernel_sysctlbyname(curthread,
++	    __DECONST(char *, "hw.iokit.console.state"), state, &len, NULL, 0,
++	    NULL, 0);
++	if (error != 0 || len == 0)
++		return (false);
++	state[sizeof(state) - 1] = '\0';
++	return (strcmp(state, "graphics") == 0 ||
++	    strcmp(state, "paused") == 0 || strcmp(state, "server") == 0 ||
++	    strcmp(state, "released") == 0);
++}
++
++/*
++ * drm_iofb_graphics_boot - is this a graphical boot?
++ *
++ * Read once, when drm.ko loads (or at the first call): the console's state
++ * then says whether the boot is graphical. A text boot (-v, -s, a serial
++ * console, no framebuffer, a kernel without the platform expert) says no
++ * and keeps upstream behaviour. Sleeping context the first time.
++ */
++bool
++drm_iofb_graphics_boot(void)
++{
++	if (drm_iofb_graphics < 0)
++		drm_iofb_graphics = drm_iofb_read_graphics() ? 1 : 0;
++	return (drm_iofb_graphics == 1);
++}
++EXPORT_SYMBOL(drm_iofb_graphics_boot);
++
++static void
++drm_iofb_load(void *arg __unused)
++{
++	(void)drm_iofb_graphics_boot();
++}
++SYSINIT(drm_iofb_load, SI_SUB_DRIVERS, SI_ORDER_ANY, drm_iofb_load, NULL);
++
++/* ---- the getters ---- */
++
++static int
++drm_iofb_get_current_mode(void *sc, struct iofb_mode *mode)
++{
++	struct drm_iofb_crtc *c = sc;
++	int error = 0;
++
++	spin_lock(&c->bdev->snap_lock);
++	if (c->snap.active)
++		*mode = c->snap.cur;
++	else
++		error = ENXIO;
++	spin_unlock(&c->bdev->snap_lock);
++	return (error);
++}
++
++static int
++drm_iofb_get_pixel_info(void *sc, struct iofb_pixel_info *pi)
++{
++	struct drm_iofb_crtc *c = sc;
++	int error = 0;
++
++	spin_lock(&c->bdev->snap_lock);
++	if (c->snap.active && c->snap.have_pi)
++		*pi = c->snap.pi;
++	else
++		error = ENXIO;
++	spin_unlock(&c->bdev->snap_lock);
++	return (error);
++}
++
++static int
++drm_iofb_get_modes(void *sc, struct iofb_mode *modes, u_int max,
++    u_int *count)
++{
++	struct drm_iofb_crtc *c = sc;
++	u_int n;
++
++	spin_lock(&c->bdev->snap_lock);
++	n = min(max, c->snap.nmodes);
++	if (n > 0 && modes != NULL)
++		memcpy(modes, c->snap.modes, n * sizeof(*modes));
++	*count = c->snap.nmodes;
++	spin_unlock(&c->bdev->snap_lock);
++	return (0);
++}
++
++static int
++drm_iofb_get_connection(void *sc, bool *connected)
++{
++	struct drm_iofb_crtc *c = sc;
++	int error = 0;
++
++	spin_lock(&c->bdev->snap_lock);
++	if (c->snap.have_conn)
++		*connected = c->snap.connected;
++	else
++		error = ENXIO;
++	spin_unlock(&c->bdev->snap_lock);
++	return (error);
++}
++
++static int
++drm_iofb_get_edid(void *sc, void *buf, size_t *len)
++{
++	struct drm_iofb_crtc *c = sc;
++	int error = 0;
++
++	spin_lock(&c->bdev->snap_lock);
++	if (c->snap.edid_len == 0)
++		error = ENOENT;
++	else {
++		if (buf != NULL)
++			memcpy(buf, c->snap.edid, min(*len, c->snap.edid_len));
++		*len = c->snap.edid_len;
++	}
++	spin_unlock(&c->bdev->snap_lock);
++	return (error);
++}
++
++/*
++ * No aperture: a DRM scanout buffer is a GEM object, not one physical
++ * range. No set_mode or set_power: the display server sets modes and DPMS
++ * through the card's KMS ioctls.
++ */
++static const struct iofb_ops drm_iofb_ops = {
++	.get_current_mode = drm_iofb_get_current_mode,
++	.get_pixel_info = drm_iofb_get_pixel_info,
++	.get_modes = drm_iofb_get_modes,
++	.get_connection = drm_iofb_get_connection,
++	.get_edid = drm_iofb_get_edid,
++};
++
++/* ---- the snapshot ---- */
++
++static uint32_t
++drm_iofb_refresh(const struct drm_display_mode *m)
++{
++	uint64_t num, den;
++
++	den = (uint64_t)m->htotal * m->vtotal;
++	if (m->clock == 0 || den == 0)
++		return ((uint32_t)drm_mode_vrefresh(m) << 16);
++	num = (uint64_t)m->clock * 1000 * 65536;
++	if (m->flags & DRM_MODE_FLAG_INTERLACE)
++		num *= 2;
++	if (m->flags & DRM_MODE_FLAG_DBLSCAN)
++		den *= 2;
++	if (m->vscan > 1)
++		den *= m->vscan;
++	return ((uint32_t)((num + den / 2) / den));
++}
++
++static void
++drm_iofb_mode(const struct drm_display_mode *m, uint32_t id,
++    struct iofb_mode *out)
++{
++	out->id = id;
++	out->width = m->hdisplay;
++	out->height = m->vdisplay;
++	out->refresh = drm_iofb_refresh(m);
++	out->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
++	if (m->type & DRM_MODE_TYPE_PREFERRED)
++		out->flags |= kDisplayModeDefaultFlag;
++	if (m->flags & DRM_MODE_FLAG_INTERLACE)
++		out->flags |= kDisplayModeInterlacedFlag;
++}
++
++/* IOPixelEncoding for the formats a scanout buffer has in practice. */
++static const char *
++drm_iofb_pixel_format(uint32_t fourcc)
++{
++	switch (fourcc) {
++	case DRM_FORMAT_XRGB8888:
++	case DRM_FORMAT_ARGB8888:
++		return ("--------RRRRRRRRGGGGGGGGBBBBBBBB");
++	case DRM_FORMAT_XBGR8888:
++	case DRM_FORMAT_ABGR8888:
++		return ("--------BBBBBBBBGGGGGGGGRRRRRRRR");
++	case DRM_FORMAT_XRGB1555:
++	case DRM_FORMAT_ARGB1555:
++		return ("-RRRRRGGGGGBBBBB");
++	case DRM_FORMAT_RGB565:
++		return ("RRRRRGGGGGGBBBBB");
++	case DRM_FORMAT_XRGB2101010:
++	case DRM_FORMAT_ARGB2101010:
++		return ("--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB");
++	default:
++		return ("");
++	}
++}
++
++/* The connector that drives `crtc', or NULL. Modeset locks held. */
++static struct drm_connector *
++drm_iofb_connector_of(struct drm_device *dev, struct drm_crtc *crtc,
++    bool atomic)
++{
++	struct drm_connector_list_iter it;
++	struct drm_connector *conn, *found = NULL;
++
++	drm_connector_list_iter_begin(dev, &it);
++	drm_for_each_connector_iter(conn, &it) {
++		if (atomic ? (conn->state != NULL &&
++		    conn->state->crtc == crtc) :
++		    (conn->encoder != NULL && conn->encoder->crtc == crtc)) {
++			drm_connector_get(conn);
++			found = conn;
++			break;
++		}
++	}
++	drm_connector_list_iter_end(&it);
++	return (found);
++}
++
++/* Fill `s' for `crtc'. mode_config.mutex and the modeset locks held. */
++static void
++drm_iofb_snap_crtc(struct drm_device *dev, struct drm_crtc *crtc,
++    struct drm_iofb_snap *s)
++{
++	const struct drm_display_mode *cur;
++	struct drm_display_mode *m;
++	struct drm_framebuffer *fb;
++	struct drm_connector *conn;
++	const struct drm_property_blob *edid;
++	bool atomic = drm_drv_uses_atomic_modeset(dev);
++	uint32_t id;
++
++	memset(s, 0, sizeof(*s));
++	if (atomic) {
++		if (crtc->state == NULL || !crtc->state->active)
++			return;
++		cur = &crtc->state->mode;
++		fb = crtc->primary != NULL && crtc->primary->state != NULL ?
++		    crtc->primary->state->fb : NULL;
++	} else {
++		if (!crtc->enabled)
++			return;
++		cur = &crtc->mode;
++		fb = crtc->primary != NULL ? crtc->primary->fb : NULL;
++	}
++	s->active = true;
++	drm_iofb_mode(cur, DRM_IOFB_MODE_UNLISTED, &s->cur);
++	s->cur.flags |= kDisplayModeDefaultFlag;
++
++	if (fb != NULL && fb->format != NULL) {
++		s->have_pi = true;
++		s->pi.bytes_per_row = fb->pitches[0];
++		s->pi.bits_per_pixel = fb->format->cpp[0] * 8;
++		s->pi.width = cur->hdisplay;
++		s->pi.height = cur->vdisplay;
++		strlcpy(s->pi.pixel_format,
++		    drm_iofb_pixel_format(fb->format->format),
++		    sizeof(s->pi.pixel_format));
++	}
++
++	conn = drm_iofb_connector_of(dev, crtc, atomic);
++	if (conn == NULL)
++		return;
++	s->have_conn = true;
++	s->connected = conn->status == connector_status_connected;
++	id = 0;
++	list_for_each_entry(m, &conn->modes, head) {
++		id++;
++		if (s->nmodes < DRM_IOFB_MODES_MAX)
++			drm_iofb_mode(m, id, &s->modes[s->nmodes]);
++		s->nmodes++;
++		if (s->cur.id == DRM_IOFB_MODE_UNLISTED &&
++		    m->hdisplay == cur->hdisplay &&
++		    m->vdisplay == cur->vdisplay &&
++		    drm_mode_vrefresh(m) == drm_mode_vrefresh(cur) &&
++		    (m->flags & DRM_MODE_FLAG_INTERLACE) ==
++		    (cur->flags & DRM_MODE_FLAG_INTERLACE))
++			s->cur.id = id;
++	}
++	s->nmodes = min_t(u_int, s->nmodes, DRM_IOFB_MODES_MAX);
++	edid = conn->edid_blob_ptr;
++	if (edid != NULL && edid->length > 0 &&
++	    edid->length <= DRM_IOFB_EDID_MAX) {
++		s->edid = kmalloc(edid->length, GFP_KERNEL);
++		if (s->edid != NULL) {
++			memcpy(s->edid, edid->data, edid->length);
++			s->edid_len = edid->length;
++		}
++	}
++	drm_connector_put(conn);
++}
++
++/* ---- reconciling ---- */
++
++static void
++drm_iofb_register_crtc(struct drm_iofb_dev *bd, struct drm_iofb_crtc *c)
++{
++	struct drm_device *dev = bd->dev;
++	char name[48];
++	void *handle = NULL;
++
++	snprintf(name, sizeof(name), "%sfb@%u", dev->driver->name, c->index);
++	EVENTHANDLER_INVOKE(iofb_bridge_register,
++	    dev->dev != NULL ? dev->dev->bsddev : NULL, name,
++	    dev->driver->name, dev->primary != NULL ? dev->primary->index : -1,
++	    (int)c->index, &drm_iofb_ops, c, &handle);
++	c->handle = handle;
++}
++
++static void
++drm_iofb_unregister_crtc(struct drm_iofb_crtc *c)
++{
++	void *handle = c->handle;
++
++	c->handle = NULL;
++	if (handle != NULL)
++		EVENTHANDLER_INVOKE(iofb_bridge_unregister, handle);
++}
++
++static void
++drm_iofb_work(struct work_struct *work)
++{
++	struct drm_iofb_dev *bd = container_of(work, struct drm_iofb_dev,
++	    work);
++	struct drm_device *dev = bd->dev;
++	struct drm_iofb_snap *snaps;
++	struct drm_crtc *crtc;
++	unsigned int i;
++	void *old;
++
++	snaps = kcalloc(bd->ncrtc, sizeof(*snaps), GFP_KERNEL);
++	if (snaps == NULL)
++		return;
++	drm_modeset_lock_all(dev);
++	drm_for_each_crtc(crtc, dev) {
++		i = drm_crtc_index(crtc);
++		if (i < bd->ncrtc)
++			drm_iofb_snap_crtc(dev, crtc, &snaps[i]);
++	}
++	drm_modeset_unlock_all(dev);
++
++	for (i = 0; i < bd->ncrtc; i++) {
++		spin_lock(&bd->snap_lock);
++		old = bd->crtcs[i].snap.edid;
++		bd->crtcs[i].snap = snaps[i];
++		spin_unlock(&bd->snap_lock);
++		kfree(old);
++	}
++	kfree(snaps);
++
++	mutex_lock(&bd->reg_lock);
++	for (i = 0; i < bd->ncrtc; i++) {
++		struct drm_iofb_crtc *c = &bd->crtcs[i];
++		bool active;
++
++		spin_lock(&bd->snap_lock);
++		active = c->snap.active;
++		spin_unlock(&bd->snap_lock);
++		if (active && c->handle == NULL)
++			drm_iofb_register_crtc(bd, c);
++		else if (!active && c->handle != NULL)
++			drm_iofb_unregister_crtc(c);
++	}
++	mutex_unlock(&bd->reg_lock);
++}
++
++/* The bridge state of `dev'. drm_iofb_list_lock held. */
++static struct drm_iofb_dev *
++drm_iofb_find_locked(struct drm_device *dev)
++{
++	struct drm_iofb_dev *bd;
++
++	list_for_each_entry(bd, &drm_iofb_list, link) {
++		if (bd->dev == dev)
++			return (bd);
++	}
++	return (NULL);
++}
++
++static struct drm_iofb_dev *
++drm_iofb_alloc(struct drm_device *dev)
++{
++	struct drm_iofb_dev *bd;
++
++	bd = kzalloc(sizeof(*bd), GFP_KERNEL);
++	if (bd == NULL)
++		return (NULL);
++	bd->dev = dev;
++	INIT_WORK(&bd->work, drm_iofb_work);
++	mutex_init(&bd->reg_lock);
++	spin_lock_init(&bd->snap_lock);
++	return (bd);
++}
++
++static void
++drm_iofb_free(struct drm_iofb_dev *bd)
++{
++	unsigned int i;
++
++	for (i = 0; i < bd->ncrtc; i++)
++		kfree(bd->crtcs[i].snap.edid);
++	kfree(bd->crtcs);
++	mutex_destroy(&bd->reg_lock);
++	spin_lock_destroy(&bd->snap_lock);
++	kfree(bd);
++}
++
++static bool
++drm_iofb_wanted(struct drm_device *dev)
++{
++	return (drm_core_check_feature(dev, DRIVER_MODESET) &&
++	    dev->primary != NULL && dev->mode_config.num_crtc > 0);
++}
++
++void
++drm_iofb_set_adopt_boot_mode(struct drm_device *dev,
++    int (*adopt)(struct drm_device *))
++{
++	struct drm_iofb_dev *bd, *nbd;
++
++	nbd = drm_iofb_alloc(dev);
++	mutex_lock(&drm_iofb_list_lock);
++	bd = drm_iofb_find_locked(dev);
++	if (bd == NULL && nbd != NULL) {
++		list_add_tail(&nbd->link, &drm_iofb_list);
++		bd = nbd;
++		nbd = NULL;
++	}
++	if (bd != NULL)
++		bd->adopt = adopt;
++	mutex_unlock(&drm_iofb_list_lock);
++	if (nbd != NULL)
++		drm_iofb_free(nbd);
++}
++EXPORT_SYMBOL(drm_iofb_set_adopt_boot_mode);
++
++/*
++ * The end of drm_dev_register(): no lock but drm_global_mutex (for legacy
++ * drivers) held. Run the driver's adopt_boot_mode() on a graphics boot,
++ * then reconcile.
++ */
++void
++drm_iofb_dev_registered(struct drm_device *dev)
++{
++	struct drm_iofb_dev *bd, *nbd;
++	struct drm_iofb_crtc *crtcs;
++	unsigned int i, n;
++
++	if (!drm_iofb_wanted(dev))
++		return;
++	n = dev->mode_config.num_crtc;
++	crtcs = kcalloc(n, sizeof(*crtcs), GFP_KERNEL);
++	nbd = drm_iofb_alloc(dev);
++	if (crtcs == NULL || nbd == NULL) {
++		kfree(crtcs);
++		if (nbd != NULL)
++			drm_iofb_free(nbd);
++		return;
++	}
++	mutex_lock(&drm_iofb_list_lock);
++	bd = drm_iofb_find_locked(dev);
++	if (bd == NULL) {
++		list_add_tail(&nbd->link, &drm_iofb_list);
++		bd = nbd;
++		nbd = NULL;
++	}
++	if (bd->registered) {			/* registered twice? */
++		mutex_unlock(&drm_iofb_list_lock);
++		kfree(crtcs);
++		if (nbd != NULL)
++			drm_iofb_free(nbd);
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		crtcs[i].bdev = bd;
++		crtcs[i].index = i;
++	}
++	bd->crtcs = crtcs;
++	bd->ncrtc = n;
++	mutex_unlock(&drm_iofb_list_lock);
++	if (nbd != NULL)
++		drm_iofb_free(nbd);
++
++	if (bd->adopt != NULL && drm_iofb_graphics_boot())
++		(void)bd->adopt(dev);
++
++	mutex_lock(&drm_iofb_list_lock);
++	bd->registered = true;
++	schedule_work(&bd->work);
++	mutex_unlock(&drm_iofb_list_lock);
++}
++
++/* The start of drm_dev_unregister(): retire every entry, then forget. */
++void
++drm_iofb_dev_unregistered(struct drm_device *dev)
++{
++	struct drm_iofb_dev *bd;
++	unsigned int i;
++
++	mutex_lock(&drm_iofb_list_lock);
++	bd = drm_iofb_find_locked(dev);
++	if (bd != NULL)
++		list_del(&bd->link);
++	mutex_unlock(&drm_iofb_list_lock);
++	if (bd == NULL)
++		return;
++	cancel_work_sync(&bd->work);
++	mutex_lock(&bd->reg_lock);
++	for (i = 0; i < bd->ncrtc; i++)
++		drm_iofb_unregister_crtc(&bd->crtcs[i]);
++	mutex_unlock(&bd->reg_lock);
++	drm_iofb_free(bd);
++}
++
++/* Something the entries show may have changed: reconcile, later. */
++void
++drm_iofb_state_changed(struct drm_device *dev)
++{
++	struct drm_iofb_dev *bd;
++
++	mutex_lock(&drm_iofb_list_lock);
++	bd = drm_iofb_find_locked(dev);
++	if (bd != NULL && bd->registered)
++		schedule_work(&bd->work);
++	mutex_unlock(&drm_iofb_list_lock);
++}
++
++/*
++ * From drm_atomic_helper_commit_hw_done(), after every atomic commit:
++ * reconcile when a CRTC's mode or activity changed, or the primary plane's
++ * buffer has a different layout. A page flip between buffers of one
++ * layout changes nothing here and schedules nothing.
++ */
++void
++drm_iofb_commit_done(struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *ocs, *ncs;
++	struct drm_plane_state *ops, *nps;
++	struct drm_framebuffer *ofb, *nfb;
++	struct drm_crtc *crtc;
++	struct drm_plane *plane;
++	bool changed = false;
++	int i;
++
++	for_each_oldnew_crtc_in_state(state, crtc, ocs, ncs, i) {
++		if (drm_atomic_crtc_needs_modeset(ncs) ||
++		    ocs->active != ncs->active) {
++			changed = true;
++			break;
++		}
++	}
++	if (!changed) {
++		for_each_oldnew_plane_in_state(state, plane, ops, nps, i) {
++			if (plane->type != DRM_PLANE_TYPE_PRIMARY)
++				continue;
++			ofb = ops->fb;
++			nfb = nps->fb;
++			if ((ofb == NULL) != (nfb == NULL) ||
++			    (ofb != NULL && (ofb->pitches[0] !=
++			    nfb->pitches[0] || ofb->format != nfb->format))) {
++				changed = true;
++				break;
++			}
++		}
++	}
++	if (changed)
++		drm_iofb_state_changed(state->dev);
++}
++
++/*
++ * The hotplug hook (drm_sysfs's hotplug events): count one connect change
++ * on each of the device's entries. Nothing else; the display server
++ * re-probes when the family tells it.
++ */
++void
++drm_iofb_hotplug(struct drm_device *dev)
++{
++	struct drm_iofb_dev *bd;
++	unsigned int i;
++
++	mutex_lock(&drm_iofb_list_lock);
++	bd = drm_iofb_find_locked(dev);
++	if (bd != NULL) {
++		mutex_lock(&bd->reg_lock);
++		for (i = 0; i < bd->ncrtc; i++) {
++			if (bd->crtcs[i].handle != NULL)
++				EVENTHANDLER_INVOKE(
++				    iofb_bridge_connect_change,
++				    bd->crtcs[i].handle);
++		}
++		mutex_unlock(&bd->reg_lock);
++	}
++	mutex_unlock(&drm_iofb_list_lock);
++}
+diff --git a/drivers/gpu/drm/drm_probe_helper.c b/drivers/gpu/drm/drm_probe_helper.c
+index ef062b3..26342e9 100644
+--- a/drivers/gpu/drm/drm_probe_helper.c
++++ b/drivers/gpu/drm/drm_probe_helper.c
+@@ -73,6 +73,7 @@ MODULE_PARM_DESC(poll, "help drm kms poll");
+ 
+ #ifdef __FreeBSD__
+ #include <sys/eventhandler.h>
++#include <drm/drm_iofb.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_property.h>
+ 
+@@ -310,11 +311,48 @@ static bool drm_kms_helper_enable_hpd(struct drm_device *dev)
+ 	return poll;
+ }
+ 
++#ifdef __FreeBSD__
++/*
++ * NextBSD (graphics#131, E93): on a graphics boot the output poll doesn't
++ * run while a display is connected. XNU polls nothing behind a running
++ * display; the connect counter and the display server's re-probe follow
++ * real hotplug (HPD interrupts still deliver it). With no display
++ * connected the poll runs as upstream's, so a monitor plugged into a
++ * connector without HPD is still found; a probe that sees a connector
++ * change state kicks the poll work, which re-arms it when the last display
++ * went away. A text boot polls as upstream does.
++ */
++static bool
++drm_kms_helper_poll_quiet(struct drm_device *dev)
++{
++	struct drm_connector_list_iter it;
++	struct drm_connector *connector;
++	bool connected = false;
++
++	if (!drm_iofb_graphics_boot())
++		return false;
++	drm_connector_list_iter_begin(dev, &it);
++	drm_for_each_connector_iter(connector, &it) {
++		if (connector->status == connector_status_connected) {
++			connected = true;
++			break;
++		}
++	}
++	drm_connector_list_iter_end(&it);
++	return connected;
++}
++#endif
++
+ #define DRM_OUTPUT_POLL_PERIOD (10*HZ)
+ static void reschedule_output_poll_work(struct drm_device *dev)
+ {
+ 	unsigned long delay = DRM_OUTPUT_POLL_PERIOD;
+ 
++#ifdef __FreeBSD__
++	if (!dev->mode_config.delayed_event && drm_kms_helper_poll_quiet(dev))
++		return;
++#endif
++
+ 	if (dev->mode_config.delayed_event)
+ 		/*
+ 		 * FIXME:
+@@ -749,6 +787,9 @@ exit:
+ 
+ #ifdef __FreeBSD__
+ 	drm_connector_announce_probe(connector);
++	/* NextBSD (graphics#131): the CRTC's IOFramebuffer shows the new
++	 * modes and EDID. */
++	drm_iofb_state_changed(dev);
+ #endif
+ 
+ 	if (list_empty(&connector->modes))
+@@ -905,6 +946,10 @@ out:
+ 	if (changed)
+ 		drm_kms_helper_hotplug_event(dev);
+ 
++#ifdef __FreeBSD__
++	if (repoll && drm_kms_helper_poll_quiet(dev))
++		repoll = false;
++#endif
+ 	if (repoll)
+ 		schedule_delayed_work(delayed_work, DRM_OUTPUT_POLL_PERIOD);
+ }
+diff --git a/drivers/gpu/drm/drm_sysfs.c b/drivers/gpu/drm/drm_sysfs.c
+index 939efde..55435dd 100644
+--- a/drivers/gpu/drm/drm_sysfs.c
++++ b/drivers/gpu/drm/drm_sysfs.c
+@@ -38,6 +38,7 @@
+ #include "drm_crtc_internal.h"
+ 
+ #include <sys/eventhandler.h>
++#include <drm/drm_iofb.h>
+ 
+ #define to_drm_connector(d) dev_get_drvdata(d)
+ 
+@@ -75,6 +76,12 @@ drm_sysfs_hotplug_notify(struct drm_device *dev, uint32_t connector_id,
+ 	EVENTHANDLER_INVOKE(drm_connector_hotplug,
+ 	    dev->dev != NULL ? dev->dev->bsddev : NULL,
+ 	    dev_name(dev->primary->kdev), connector_id, property_id);
++	/*
++	 * NextBSD (graphics#131): a connection change counts one connect
++	 * change on each of the device's CRTC IOFramebuffers. Only that.
++	 */
++	if (property_id == 0)
++		drm_iofb_hotplug(dev);
+ }
+ 
+ static char *drm_devnode(struct device *dev, umode_t *mode)
+diff --git a/drm/Makefile b/drm/Makefile
+index 0213ae0..446ba56 100644
+--- a/drm/Makefile
++++ b/drm/Makefile
+@@ -12,6 +12,7 @@ KMOD=	drm
+ EXPORT_SYMS=	YES
+ 
+ SRCS=	drm_atomic.c \
++	drm_iofb_freebsd.c \
+ 	drm_atomic_helper.c \
+ 	drm_atomic_state_helper.c \
+ 	drm_atomic_uapi.c \
+diff --git a/include/drm/drm_iofb.h b/include/drm/drm_iofb.h
+new file mode 100644
+index 0000000..3930be2
+--- /dev/null
++++ b/include/drm/drm_iofb.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * NextBSD: the drm-kmod -> IOFramebuffer bridge (drm_iofb_freebsd.c,
++ * nextbsd-kernel-extensions-graphics#131, E93).
++ */
++#ifndef _DRM_IOFB_H_
++#define	_DRM_IOFB_H_
++
++#ifdef __FreeBSD__
++#include <linux/types.h>
++
++struct drm_device;
++struct drm_connector;
++struct drm_atomic_state;
++
++/*
++ * drm_iofb_set_adopt_boot_mode - a driver's optional adopt_boot_mode() hook
++ * @dev: the DRM device, before drm_dev_register()
++ * @adopt: the hook
++ *
++ * On a graphics boot the bridge calls @adopt once, at the end of
++ * drm_dev_register() and before it registers any IOFramebuffer. A driver
++ * that can read the booter's scanout out of its hardware makes its CRTC,
++ * plane and connector state describe it there (and may call
++ * drm_client_adopt_boot_mode() with the size). Return 0 when the state now
++ * describes the running display: its active CRTCs then get their
++ * IOFramebuffer at once, before any commit. Any other value: the
++ * IOFramebuffer comes with the driver's first commit. Not called on a text
++ * boot.
++ */
++void	drm_iofb_set_adopt_boot_mode(struct drm_device *dev,
++	    int (*adopt)(struct drm_device *dev));
++
++/* The core's calls; drivers don't call these. */
++void	drm_iofb_dev_registered(struct drm_device *dev);
++void	drm_iofb_dev_unregistered(struct drm_device *dev);
++void	drm_iofb_commit_done(struct drm_atomic_state *old_state);
++void	drm_iofb_state_changed(struct drm_device *dev);
++void	drm_iofb_hotplug(struct drm_device *dev);
++bool	drm_iofb_graphics_boot(void);
++#endif
++
++#endif /* _DRM_IOFB_H_ */

@@ -1,0 +1,847 @@
+drm_iofb: the console draws into the CRTC's scanout buffer; no fbdev in graphics mode
+
+E93 (nextbsd/nextbsd#1060, nextbsd-kernel-extensions-graphics#131). XNU's
+IOFramebuffer gives the platform expert a kernel mapping of its scanout
+buffer (setConsoleInfo() -> PE_initialize_console()) and moves it on every
+mode change: kPEDisableScreen, kPEBaseAddressChange,
+kPERefreshBootGraphics, kPEEnableScreen. The boot graphics and the text
+console then draw straight into the pixels on screen. Until now drm-kmod
+moved the console at fbdev registration and drew it through the fbdev
+buffer (patches 0009, 0010 and 0011). This patch replaces those three with
+the XNU shape, in the bridge (drm_iofb_freebsd.c). Text boots (-v, -s,
+serial, a kernel without the platform expert) are unchanged.
+
+The console's buffer. On a graphics boot the fbdev helper is only the
+in-kernel client that owns the console's scanout buffer: a dumb buffer it
+allocates and commits when no DRM master owns the CRTC (at boot, and
+again at lastclose once the last master is gone).
+- linux_fb.c registers no fbd(4) child, so there is no /dev/fb*.
+- drm_iofb_console_attach() picks the struct fb_info the console draws on.
+  When the helper's screen is the scanout buffer (drm_fbdev_shmem,
+  drm_fbdev_dma, i915, radeon) that is the helper's own fbio. When it is a
+  shadow that a damage worker blits into the buffer (drm_fbdev_ttm: bochs,
+  amdgpu), the console gets its own mapping of the buffer, pinned, and
+  nothing draws into the shadow. vt(4) is handed that fb_info and draws
+  into it with vt_fb's routines (vt_drmfb's direct mode). Text shows at
+  once, with no worker in the way, under kdb and in a panic too.
+
+Mode match. Every commit of the helper's configuration
+(__drm_fb_helper_restore_fbdev_mode_unlocked()) is a mode match:
+- drm_iofb_console_pre(), before the commit: kPEDisableScreen,
+  kPEBaseAddressChange and kPERefreshBootGraphics into the buffer, so its
+  first scanout already shows the boot picture, plus a synchronous flush
+  for helpers whose buffer needs one (virtio-gpu's drm_fbdev_shmem), as
+  0010 did.
+- drm_iofb_console_post(), after the commit: kPEEnableScreen.
+- For a shadowed helper, the first time, the buffer is painted through a
+  temporary mapping. It is pinned and mapped for good once the commit has
+  placed it for scanout, and kPEBaseAddressChange follows the commit.
+- kPERefreshBootGraphics only paints while the boot graphics own the
+  screen. Once a display server has had it, the text console comes back
+  instead (kPEAcquireScreen, nextbsd-kernel#500) and redraws the buffer.
+- Nothing is sent while a DRM master owns the device.
+
+vt(4) still switches backends at registration, and vt_drmfb still keeps the
+pixels on a graphics boot (vt_drmfb_inherit). Its postswitch runs the
+helper's first commit, which is the console's first mode match.
+
+Departure. drm_iofb_console_detach() runs from __unregister_framebuffer()
+before the helper frees the buffer: kPEDisableScreen with the console's
+fb_info, then kPEEnableScreen with nothing to draw on, then the unmap and
+unpin. linux_fb_forget_boot_picture() (0020) clears the console's own
+mapping when it has one, without a damage flush. A flush would blit the
+shadow over the text console.
+
+Display servers. pe_drm_master moves here from 0009, unchanged: the first
+DRM master releases the console and the last one dropped re-acquires it.
+
+What 0009-0011 did, and where it went:
+- 0009 (console moved at fbdev registration, no clear): replaced by the
+  mode-match ops above and vt_drmfb_inherit. pe_drm_master and the
+  bootverbose-only fb_info_print() move here.
+- 0010 (pre-fill before the first scanout): drm_iofb_console_pre().
+- 0011 (the efifb freeze as a kPEDisableScreen/kPEEnableScreen pair): the
+  freeze is FB_FLAG_NOWRITE again. The kernel's spinner checks that flag
+  on every tick, so it stops touching the boot framebuffer either way, and
+  the console's next mode match moves it. i915's "keep the BIOS
+  framebuffer live" path is gone with it. The freeze lasts from
+  intelfb_create() to the helper's first commit, which now follows
+  directly.
+
+drm.ko still links nothing from the kernel: the console ops go through
+pe_console_op, invoked by name.
+
+diff --git a/drivers/gpu/drm/drm_auth.c b/drivers/gpu/drm/drm_auth.c
+index 99fbe6f..cd84e91 100644
+--- a/drivers/gpu/drm/drm_auth.c
++++ b/drivers/gpu/drm/drm_auth.c
+@@ -38,6 +38,35 @@
+ 
+ #include "drm_internal.h"
+ 
++#ifdef __FreeBSD__
++#include <sys/bus.h>
++#include <sys/eventhandler.h>
++
++/*
++ * NextBSD (E19, E93): a display server taking or giving up the screen,
++ * Darwin's WindowServer opening and closing IOFramebuffer. The kernel's
++ * platform expert turns the first master into kPEReleaseScreen (the boot
++ * spinner stops, the pixels stay, the text console stops drawing) and the
++ * last one dropped into kPEAcquireScreen (the text console comes back,
++ * nextbsd-kernel#500). Invoked BY NAME, the same contract as patch 0007, so drm.ko links
++ * nothing from the kernel side and the invoke is a no-op on a kernel without
++ * it. The typedef and EVENTHANDLER_DECLARE line repeat nextbsd-kernel's
++ * <sys/pexpert.h> exactly; keep both sides identical.
++ *
++ *   dev       the newbus device the driver attached to (dev->dev->bsddev)
++ *   acquired  1 when a master is set, 0 when it is dropped
++ */
++typedef void (*pe_drm_master_fn)(void *, device_t, int);
++EVENTHANDLER_DECLARE(pe_drm_master, pe_drm_master_fn);
++
++static void
++drm_pe_master_notify(struct drm_device *dev, int acquired)
++{
++	EVENTHANDLER_INVOKE(pe_drm_master,
++	    dev->dev != NULL ? dev->dev->bsddev : NULL, acquired);
++}
++#endif
++
+ /**
+  * DOC: master and authentication
+  *
+@@ -166,6 +195,9 @@ static void drm_set_master(struct drm_device *dev, struct drm_file *fpriv,
+ 		dev->driver->master_set(dev, fpriv, new_master);
+ 
+ 	fpriv->was_master = true;
++#ifdef __FreeBSD__
++	drm_pe_master_notify(dev, 1);
++#endif
+ }
+ 
+ static int drm_new_set_master(struct drm_device *dev, struct drm_file *fpriv)
+@@ -305,6 +337,9 @@ static void drm_drop_master(struct drm_device *dev,
+ 	if (dev->driver->master_drop)
+ 		dev->driver->master_drop(dev, fpriv);
+ 	drm_master_put(&dev->master);
++#ifdef __FreeBSD__
++	drm_pe_master_notify(dev, 0);
++#endif
+ }
+ 
+ int drm_dropmaster_ioctl(struct drm_device *dev, void *data,
+diff --git a/drivers/gpu/drm/drm_fb_helper.c b/drivers/gpu/drm/drm_fb_helper.c
+index db2533f..680a6b2 100644
+--- a/drivers/gpu/drm/drm_fb_helper.c
++++ b/drivers/gpu/drm/drm_fb_helper.c
+@@ -229,6 +229,9 @@ __drm_fb_helper_restore_fbdev_mode_unlocked(struct drm_fb_helper *fb_helper,
+ {
+ 	bool do_delayed;
+ 	int ret;
++#ifdef __FreeBSD__
++	bool console;
++#endif
+ 
+ 	if (!drm_fbdev_emulation || !fb_helper)
+ 		return -ENODEV;
+@@ -237,6 +240,15 @@ __drm_fb_helper_restore_fbdev_mode_unlocked(struct drm_fb_helper *fb_helper,
+ 		return 0;
+ 
+ 	mutex_lock(&fb_helper->lock);
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD (graphics#131, E93): committing the helper's configuration
++	 * is a mode match for the console's scanout buffer: the console moves
++	 * onto it around the commit, as XNU's IOFramebuffer moves it with
++	 * setConsoleInfo(). Graphics boots only.
++	 */
++	console = drm_iofb_console_pre(fb_helper);
++#endif
+ 	if (force) {
+ 		/*
+ 		 * Yes this is the _locked version which expects the master lock
+@@ -247,6 +259,9 @@ __drm_fb_helper_restore_fbdev_mode_unlocked(struct drm_fb_helper *fb_helper,
+ 	} else {
+ 		ret = drm_client_modeset_commit(&fb_helper->client);
+ 	}
++#ifdef __FreeBSD__
++	drm_iofb_console_post(fb_helper, console, ret);
++#endif
+ 
+ 	do_delayed = fb_helper->delayed_hotplug;
+ 	if (do_delayed)
+diff --git a/drivers/gpu/drm/drm_iofb_freebsd.c b/drivers/gpu/drm/drm_iofb_freebsd.c
+index 7d8d25b..fc841d5 100644
+--- a/drivers/gpu/drm/drm_iofb_freebsd.c
++++ b/drivers/gpu/drm/drm_iofb_freebsd.c
+@@ -71,8 +71,18 @@
+ #include <drm/drm_modeset_lock.h>
+ #include <drm/drm_plane.h>
+ #include <drm/drm_property.h>
++#include <drm/drm_client.h>
++#include <drm/drm_fb_helper.h>
++#include <drm/drm_gem.h>
++#include <linux/fb.h>
++#include <linux/iosys-map.h>
++
++#include "drm_internal.h"
++
++#undef fb_info
+ 
+ #include <sys/eventhandler.h>
++#include <sys/fbio.h>
+ #include <sys/sysctl.h>		/* kernel_sysctlbyname() */
+ 
+ /* ---- the contract with nextbsd-kernel's iokit_graphics.{c,h} ---- */
+@@ -764,3 +774,349 @@ drm_iofb_hotplug(struct drm_device *dev)
+ 	}
+ 	mutex_unlock(&drm_iofb_list_lock);
+ }
++
++/* ---- the console ---- */
++
++/*
++ * XNU's IOFramebuffer hands the console a kernel mapping of its scanout
++ * buffer (setConsoleInfo() -> PE_initialize_console()) and moves it on
++ * every mode change: kPEDisableScreen, kPEBaseAddressChange,
++ * kPERefreshBootGraphics, kPEEnableScreen. The boot graphics and the text
++ * console then draw straight into the pixels on screen. This is that, for
++ * drm-kmod, on a graphics boot:
++ *
++ * - The console's buffer is the fbdev helper's: a dumb buffer its client
++ *   allocates and commits when no DRM master owns the CRTC (at boot, and
++ *   again when the last master goes, at lastclose). There is no fbdev
++ *   device in graphics mode (linux_fb.c): the helper is only the in-kernel
++ *   client that owns the console's scanout.
++ * - drm_iofb_console_attach() picks the struct fb_info the console draws
++ *   on. When the helper's screen is the scanout buffer itself
++ *   (drm_fbdev_shmem, drm_fbdev_dma, i915, radeon) that is the helper's
++ *   own fbio. When it is a shadow that a damage worker blits into the
++ *   buffer (drm_fbdev_ttm: bochs, amdgpu, ...), the console gets its own
++ *   mapping of the buffer, pinned, and the shadow is never drawn on: vt(4)
++ *   draws through vt_fb's routines (vt_drmfb.c), the platform expert
++ *   through its own, and nothing waits for a worker, a panic included.
++ * - Every commit of the helper's configuration is a mode match.
++ *   drm_iofb_console_pre() sends kPEDisableScreen, kPEBaseAddressChange
++ *   and kPERefreshBootGraphics into the buffer before the commit scans it
++ *   out, so its first frame already shows the boot picture;
++ *   drm_iofb_console_post() sends kPEEnableScreen after it. The first time
++ *   for a shadowed helper the buffer is painted through a temporary
++ *   mapping, and pinned and mapped for good once the commit has placed it
++ *   for scanout; kPEBaseAddressChange then follows the commit.
++ *   kPERefreshBootGraphics paints only while the boot graphics own the
++ *   screen; once a display server has had it, the text console comes back
++ *   instead (kPEAcquireScreen, nextbsd-kernel#500).
++ * - Nothing is sent while a DRM master owns the device: the display
++ *   server's pixels are its own (pe_drm_master in drm_auth.c releases and
++ *   re-acquires the console).
++ * - drm_iofb_console_detach() is the buffer's departure, before the
++ *   helper frees it: kPEDisableScreen with it, then kPEEnableScreen with
++ *   nothing to draw on.
++ *
++ * One console: the helper vt(4) renders on. Console ops are invoked by
++ * name (pe_console_op), as in linux_fb.c; drm.ko links nothing from the
++ * kernel. Text boots never get here.
++ */
++
++typedef void (*pe_console_op_fn)(void *, struct fb_info *, int);
++EVENTHANDLER_DECLARE(pe_console_op, pe_console_op_fn);
++
++#define	kPEEnableScreen		6
++#define	kPEDisableScreen	7
++#define	kPEBaseAddressChange	8
++#define	kPERefreshBootGraphics	9
++
++struct drm_iofb_console {
++	struct drm_fb_helper	*helper;
++	struct fb_info		*cfb;		/* what the console draws on */
++	struct fb_info		fb;		/* the buffer's own mapping */
++	bool			direct;		/* cfb == &fb */
++	bool			mapped;		/* cfb->fb_vbase is valid */
++	struct drm_gem_object	*gem;		/* pinned, mapped (direct) */
++	struct iosys_map	map;
++};
++
++static struct drm_iofb_console *drm_iofb_cons;
++static DEFINE_MUTEX(drm_iofb_cons_lock);
++
++static void
++drm_iofb_pe_op(struct fb_info *fb, int op)
++{
++	EVENTHANDLER_INVOKE(pe_console_op, fb, op);
++}
++
++/* The boot graphics own the screen ("graphics" or "paused"). */
++static bool
++drm_iofb_splash_up(void)
++{
++	char state[16];
++	size_t len;
++	int error;
++
++	len = sizeof(state);
++	error = kernel_sysctlbyname(curthread,
++	    __DECONST(char *, "hw.iokit.console.state"), state, &len, NULL, 0,
++	    NULL, 0);
++	if (error != 0 || len == 0)
++		return (false);
++	state[sizeof(state) - 1] = '\0';
++	return (strcmp(state, "graphics") == 0 || strcmp(state, "paused") == 0);
++}
++
++static void *
++drm_iofb_map_vaddr(const struct iosys_map *map)
++{
++	return (map->is_iomem ? (void *)map->vaddr_iomem : map->vaddr);
++}
++
++/*
++ * True when the helper draws into a shadow of its buffer rather than into
++ * the buffer: its client buffer maps elsewhere than its screen.
++ */
++static bool
++drm_iofb_helper_shadowed(struct drm_fb_helper *helper)
++{
++	struct linux_fb_info *info = helper->info;
++	struct drm_gem_object *gem;
++	struct iosys_map map;
++	void *screen;
++	bool shadowed;
++
++	if (helper->buffer == NULL || helper->buffer->gem == NULL ||
++	    info == NULL)
++		return (false);
++	screen = info->screen_buffer != NULL ? (void *)info->screen_buffer :
++	    (void *)info->screen_base;
++	gem = helper->buffer->gem;
++	drm_gem_lock(gem);
++	if (drm_gem_vmap(gem, &map) != 0) {
++		drm_gem_unlock(gem);
++		return (false);
++	}
++	shadowed = drm_iofb_map_vaddr(&map) != screen;
++	drm_gem_vunmap(gem, &map);
++	drm_gem_unlock(gem);
++	return (shadowed);
++}
++
++void *
++drm_iofb_console_attach(struct drm_fb_helper *helper)
++{
++	struct linux_fb_info *info = helper->info;
++	struct drm_iofb_console *c;
++
++	if (!drm_iofb_graphics_boot())
++		return (&info->fbio);
++	c = kzalloc(sizeof(*c), GFP_KERNEL);
++	if (c == NULL)
++		return (&info->fbio);
++	c->helper = helper;
++	if (drm_iofb_helper_shadowed(helper)) {
++		/* Its own mapping comes with the first commit. */
++		c->fb = info->fbio;
++		c->fb.fb_vbase = 0;
++		c->fb.fb_pbase = 0;
++		c->fb.fb_fbd_dev = NULL;
++		c->fb.fb_flags |= FB_FLAG_NOWRITE | FB_FLAG_NOMMAP;
++		c->fb.fb_priv = helper;
++		c->cfb = &c->fb;
++		c->direct = true;
++	} else {
++		c->cfb = &info->fbio;
++		c->mapped = info->fbio.fb_vbase != 0;
++	}
++	mutex_lock(&drm_iofb_cons_lock);
++	if (drm_iofb_cons != NULL) {
++		/* vt(4) keeps the first console; this one is not it. */
++		mutex_unlock(&drm_iofb_cons_lock);
++		kfree(c);
++		return (&info->fbio);
++	}
++	drm_iofb_cons = c;
++	mutex_unlock(&drm_iofb_cons_lock);
++	return (c->cfb);
++}
++EXPORT_SYMBOL(drm_iofb_console_attach);
++
++void *
++drm_iofb_console_vt_fb(struct drm_fb_helper *helper)
++{
++	void *fb = &helper->info->fbio;
++
++	mutex_lock(&drm_iofb_cons_lock);
++	if (drm_iofb_cons != NULL && drm_iofb_cons->helper == helper)
++		fb = drm_iofb_cons->cfb;
++	mutex_unlock(&drm_iofb_cons_lock);
++	return (fb);
++}
++EXPORT_SYMBOL(drm_iofb_console_vt_fb);
++
++bool
++drm_iofb_console_detach(struct drm_fb_helper *helper)
++{
++	struct drm_iofb_console *c;
++
++	mutex_lock(&drm_iofb_cons_lock);
++	c = drm_iofb_cons;
++	if (c == NULL || c->helper != helper) {
++		mutex_unlock(&drm_iofb_cons_lock);
++		return (false);
++	}
++	drm_iofb_cons = NULL;
++	mutex_unlock(&drm_iofb_cons_lock);
++
++	/* The spinner forgets the buffer before it goes. */
++	drm_iofb_pe_op(c->cfb, kPEDisableScreen);
++	drm_iofb_pe_op(NULL, kPEEnableScreen);
++	if (c->gem != NULL) {
++		drm_gem_lock(c->gem);
++		drm_gem_vunmap(c->gem, &c->map);
++		drm_gem_unpin_locked(c->gem);
++		drm_gem_unlock(c->gem);
++		drm_gem_object_put(c->gem);
++	}
++	kfree(c);
++	return (true);
++}
++EXPORT_SYMBOL(drm_iofb_console_detach);
++
++/*
++ * Paint the boot graphics into the not yet mapped buffer of a shadowed
++ * helper, through a temporary mapping, before its first scanout.
++ */
++static void
++drm_iofb_console_prefill(struct drm_iofb_console *c)
++{
++	struct drm_gem_object *gem = c->helper->buffer->gem;
++	struct iosys_map map;
++	struct fb_info tmp;
++
++	drm_gem_lock(gem);
++	if (drm_gem_vmap(gem, &map) == 0) {
++		tmp = *c->cfb;
++		tmp.fb_vbase = (vm_offset_t)drm_iofb_map_vaddr(&map);
++		tmp.fb_flags &= ~FB_FLAG_NOWRITE;
++		drm_iofb_pe_op(&tmp, kPERefreshBootGraphics);
++		drm_gem_vunmap(gem, &map);
++	}
++	drm_gem_unlock(gem);
++}
++
++bool
++drm_iofb_console_pre(struct drm_fb_helper *helper)
++{
++	struct drm_device *dev = helper->dev;
++	struct linux_fb_info *info = helper->info;
++	struct drm_iofb_console *c;
++	struct drm_clip_rect clip;
++	bool splash;
++
++	mutex_lock(&drm_iofb_cons_lock);
++	c = drm_iofb_cons;
++	if (c == NULL || c->helper != helper || info == NULL) {
++		mutex_unlock(&drm_iofb_cons_lock);
++		return (false);
++	}
++	/* A display server owns the screen: its pixels, no console ops. */
++	if (!drm_master_internal_acquire(dev)) {
++		mutex_unlock(&drm_iofb_cons_lock);
++		return (false);
++	}
++	drm_master_internal_release(dev);
++
++	splash = drm_iofb_splash_up();
++	drm_iofb_pe_op(NULL, kPEDisableScreen);
++	if (c->mapped) {
++		drm_iofb_pe_op(c->cfb, kPEBaseAddressChange);
++		drm_iofb_pe_op(c->cfb, kPERefreshBootGraphics);
++	} else if (c->direct)
++		drm_iofb_console_prefill(c);
++	if (splash) {
++		linux_fb_boot_picture_painted(info);
++		/*
++		 * A helper whose screen is the buffer but which must flush it
++		 * (drm_fbdev_shmem on virtio-gpu) gets a synchronous full
++		 * flush, so the picture is there before the scanout.
++		 */
++		if (!c->direct && helper->funcs != NULL &&
++		    helper->funcs->fb_dirty != NULL) {
++			clip.x1 = 0;
++			clip.y1 = 0;
++			clip.x2 = info->var.xres;
++			clip.y2 = info->var.yres;
++			(void)helper->funcs->fb_dirty(helper, &clip);
++		}
++	}
++	mutex_unlock(&drm_iofb_cons_lock);
++	return (true);
++}
++EXPORT_SYMBOL(drm_iofb_console_pre);
++
++/* Pin and map a shadowed helper's buffer for good, once it is placed. */
++static void
++drm_iofb_console_map(struct drm_iofb_console *c)
++{
++	struct drm_gem_object *gem = c->helper->buffer->gem;
++
++	drm_gem_lock(gem);
++	if (drm_gem_pin_locked(gem) != 0) {
++		drm_gem_unlock(gem);
++		return;
++	}
++	if (drm_gem_vmap(gem, &c->map) != 0) {
++		drm_gem_unpin_locked(gem);
++		drm_gem_unlock(gem);
++		return;
++	}
++	drm_gem_unlock(gem);
++	drm_gem_object_get(gem);
++	c->gem = gem;
++	c->fb.fb_vbase = (vm_offset_t)drm_iofb_map_vaddr(&c->map);
++	c->fb.fb_flags &= ~FB_FLAG_NOWRITE;
++	c->mapped = true;
++	drm_iofb_pe_op(c->cfb, kPEBaseAddressChange);
++}
++
++void
++drm_iofb_console_post(struct drm_fb_helper *helper, bool open, int ret)
++{
++	struct drm_iofb_console *c;
++
++	if (!open)
++		return;
++	mutex_lock(&drm_iofb_cons_lock);
++	c = drm_iofb_cons;
++	if (c == NULL || c->helper != helper) {
++		mutex_unlock(&drm_iofb_cons_lock);
++		/* Close the pair pre() opened. */
++		drm_iofb_pe_op(NULL, kPEEnableScreen);
++		return;
++	}
++	if (c->direct && !c->mapped && ret == 0)
++		drm_iofb_console_map(c);
++	drm_iofb_pe_op(c->mapped ? c->cfb : NULL, kPEEnableScreen);
++	mutex_unlock(&drm_iofb_cons_lock);
++}
++EXPORT_SYMBOL(drm_iofb_console_post);
++
++bool
++drm_iofb_console_clear(struct drm_fb_helper *helper)
++{
++	struct drm_iofb_console *c;
++	bool done = false;
++
++	mutex_lock(&drm_iofb_cons_lock);
++	c = drm_iofb_cons;
++	if (c != NULL && c->helper == helper && c->direct && c->mapped &&
++	    c->fb.fb_stride > 0 && c->fb.fb_height > 0) {
++		memset((void *)c->fb.fb_vbase, 0,
++		    (size_t)c->fb.fb_stride * c->fb.fb_height);
++		done = true;
++	}
++	mutex_unlock(&drm_iofb_cons_lock);
++	return (done);
++}
++EXPORT_SYMBOL(drm_iofb_console_clear);
+diff --git a/drivers/gpu/drm/linux_fb.c b/drivers/gpu/drm/linux_fb.c
+index bad7337..f91e03f 100644
+--- a/drivers/gpu/drm/linux_fb.c
++++ b/drivers/gpu/drm/linux_fb.c
+@@ -48,6 +48,7 @@ __FBSDID("$FreeBSD$");
+ #include <video/cmdline.h>
+ #undef fb_info
+ #include <drm/drm_os_freebsd.h>
++#include <drm/drm_iofb.h>
+ 
+ MALLOC_DEFINE(LKPI_FB_MEM, "fb_kms", "FB KMS Data Structures");
+ 
+@@ -229,6 +230,14 @@ linux_fb_forget_boot_picture(struct drm_device *dev, struct drm_framebuffer *fb)
+ 	if (!atomic_cmpset_ptr((volatile uintptr_t *)&pe_splash_fb_info,
+ 	    (uintptr_t)info, (uintptr_t)NULL))
+ 		return;
++	/*
++	 * NextBSD (graphics#131): the console draws into its own mapping of
++	 * a shadowed helper's scanout buffer, and the splash is there, not
++	 * in the shadow. Clear it there, with no damage flush, which would
++	 * blit the shadow over the text console.
++	 */
++	if (drm_iofb_console_clear(fb_helper))
++		return;
+ 	if (info->screen_buffer == NULL)
+ 		return;
+ 	len = (size_t)info->fix.line_length * info->var.yres_virtual;
+@@ -281,6 +290,9 @@ vt_restore_fbdev_mode(void *arg, int pending)
+ static void
+ fb_info_print(struct linux_fb_info *info)
+ {
++	/* NextBSD (E19): attach details are for verbose boots only. */
++	if (!bootverbose)
++		return;
+ 	printf("start FB_INFO:\n");
+ 	printf("height=%d width=%d depth=%d\n",
+ 	       info->var.yres, info->var.xres, info->var.bits_per_pixel);
+@@ -365,6 +377,9 @@ static int
+ __register_framebuffer(struct linux_fb_info *fb_info)
+ {
+ 	int err;
++	bool graphics;
++	device_t pdev;
++	struct fb_info *vfb;
+ 	struct drm_fb_helper *fb_helper;
+ 
+ 	fb_helper = (struct drm_fb_helper *)fb_info->fbio.fb_priv;
+@@ -383,27 +398,52 @@ __register_framebuffer(struct linux_fb_info *fb_info)
+ 	fb_info->fbio.fb_size = fb_info->fix.smem_len;
+ 	fb_info->fbio.fb_vbase = (uintptr_t)fb_info->screen_base;
+ 
+-	fb_info->fbio.fb_fbd_dev = device_add_child(fb_info->fb_bsddev, "fbd",
+-				device_get_unit(fb_info->fb_bsddev));
++	/*
++	 * NextBSD (graphics#131, E93): no fbdev device on a graphics boot. The
++	 * helper is only the in-kernel client that owns the console's scanout
++	 * buffer; nothing in userland opens /dev/fb*, and the display server
++	 * uses the DRM node. Text boots keep the fbd(4) child.
++	 */
++	graphics = drm_iofb_graphics_boot();
++	if (!graphics)
++		fb_info->fbio.fb_fbd_dev = device_add_child(fb_info->fb_bsddev,
++		    "fbd", device_get_unit(fb_info->fb_bsddev));
++	pdev = fb_info->fbio.fb_fbd_dev != NULL ? fb_info->fbio.fb_fbd_dev :
++	    fb_info->fb_bsddev;
+ 
+ 	/* tell vt_drmfb to initialize color map */
+ 	fb_info->fbio.fb_cmsize = 0;
+ 	if (fb_info->fbio.fb_bpp == 0) {
+-		device_printf(fb_info->fbio.fb_fbd_dev,
+-		    "fb_bpp not set, setting to 8\n");
++		device_printf(pdev, "fb_bpp not set, setting to 8\n");
+ 		fb_info->fbio.fb_bpp = 32;
+ 	}
+-	if ((err = vt_drmfb_attach(&fb_info->fbio)) != 0) {
++
++	/*
++	 * NextBSD (graphics#131, E93): on a graphics boot the console follows
++	 * the scanout buffer, as on XNU, not the fbdev registration. vt(4)
++	 * gets the struct fb_info the console draws on (a mapping of the
++	 * scanout buffer itself, drm_iofb_console_attach()) and keeps the
++	 * pixels (vt_drmfb_inherit); the console moves onto the buffer around
++	 * the helper's first commit, which vt_drmfb_postswitch() runs
++	 * (drm_iofb_console_pre()/post()). Text boots: as upstream.
++	 */
++	vfb = graphics ? drm_iofb_console_attach(fb_helper) : &fb_info->fbio;
++	vt_drmfb_inherit = graphics;
++	err = vt_drmfb_attach(vfb);
++	vt_drmfb_inherit = false;
++	if (err != 0) {
++		if (graphics)
++			(void)drm_iofb_console_detach(fb_helper);
+ 		switch (err) {
+ 		case EEXIST:
+-			device_printf(fb_info->fbio.fb_fbd_dev,
++			device_printf(pdev,
+ 			    "not attached to vt(4) console; "
+ 			    "another device has precedence (err=%d)\n",
+ 			    err);
+ 			err = 0;
+ 			break;
+ 		default:
+-			device_printf(fb_info->fbio.fb_fbd_dev,
++			device_printf(pdev,
+ 			    "failed to attach to vt(4) console (err=%d)\n",
+ 			    err);
+ 		}
+@@ -427,11 +467,14 @@ linux_register_framebuffer(struct linux_fb_info *fb_info)
+ static int
+ __unregister_framebuffer(struct linux_fb_info *fb_info)
+ {
++	struct drm_fb_helper *fb_helper;
+ 
+ 	(void)atomic_cmpset_ptr((volatile uintptr_t *)&pe_splash_fb_info,
+ 	    (uintptr_t)fb_info, (uintptr_t)NULL);
+ 
+-	vt_drmfb_detach(&fb_info->fbio);
++	fb_helper = (struct drm_fb_helper *)fb_info->fbio.fb_priv;
++	vt_drmfb_detach(fb_helper != NULL ?
++	    drm_iofb_console_vt_fb(fb_helper) : &fb_info->fbio);
+ 
+ 	/*
+ 	 * NextBSD (E93, nextbsd/nextbsd#1067): the framebuffer driver reports
+@@ -441,10 +484,14 @@ __unregister_framebuffer(struct linux_fb_info *fb_info)
+ 	 * before fb_destroy frees it (kPEDisableScreen with the departing
+ 	 * fb_info, then kPEEnableScreen with nothing to draw on until the
+ 	 * next framebuffer arrives). Both are no-ops on a text boot and on a
+-	 * kernel without the platform expert.
++	 * kernel without the platform expert. On a graphics boot the
++	 * console's own mapping of the buffer departs too, and is unmapped
++	 * (drm_iofb_console_detach()).
+ 	 */
+-	pe_console_op_invoke(&fb_info->fbio, kPEDisableScreen);
+-	pe_console_op_invoke(NULL, kPEEnableScreen);
++	if (fb_helper == NULL || !drm_iofb_console_detach(fb_helper)) {
++		pe_console_op_invoke(&fb_info->fbio, kPEDisableScreen);
++		pe_console_op_invoke(NULL, kPEEnableScreen);
++	}
+ 
+ 	if (fb_info->fbio.fb_fbd_dev) {
+ 		mtx_lock(&Giant);
+diff --git a/drivers/gpu/drm/vt_drmfb.c b/drivers/gpu/drm/vt_drmfb.c
+index b4b1430..cbcf54c 100644
+--- a/drivers/gpu/drm/vt_drmfb.c
++++ b/drivers/gpu/drm/vt_drmfb.c
+@@ -71,6 +71,22 @@ vd_setpixel_t		vt_drmfb_setpixel;
+ vd_invalidate_text_t	vt_drmfb_invalidate_text;
+ vd_postswitch_t		vt_drmfb_postswitch;
+ 
++bool vt_drmfb_inherit;
++
++/*
++ * NextBSD (graphics#131, E93): on a graphics boot whose fbdev helper draws
++ * into a shadow (drm_fbdev_ttm), vt(4) is handed the console's own mapping
++ * of the scanout buffer (drm_iofb_console_attach()) instead of the
++ * helper's fbio, and draws straight into it with vt_fb's routines: no
++ * shadow, no damage worker, so text shows at once and under kdb or a
++ * panic. fb_priv still names the helper, for postswitch and kdb.
++ */
++static bool
++vt_drmfb_direct(struct fb_info *fbio)
++{
++	return (fbio != &to_linux_fb_info(fbio)->fbio);
++}
++
+ static struct vt_driver vt_drmfb_driver = {
+ 	.vd_name = "drmfb",
+ 	.vd_init = vt_drmfb_init,
+@@ -107,6 +123,10 @@ VT_DRIVER_DECLARE(vt_drmfb, vt_drmfb_driver);
+ void
+ vt_drmfb_setpixel(struct vt_device *vd, int x, int y, term_color_t color)
+ {
++	if (vt_drmfb_direct(vd->vd_softc)) {
++		vt_fb_setpixel(vd, x, y, color);
++		return;
++	}
+ 	vt_drmfb_drawrect(vd, x, y, x, y, 1, color);
+ }
+ 
+@@ -121,6 +141,10 @@ vt_drmfb_drawrect(
+ 	struct fb_fillrect rect;
+ 
+ 	fbio = vd->vd_softc;
++	if (vt_drmfb_direct(fbio)) {
++		vt_fb_drawrect(vd, x1, y1, x2, y2, fill, color);
++		return;
++	}
+ 	info = to_linux_fb_info(fbio);
+ 	if (info->fbops->fb_fillrect == NULL)
+ 		return;
+@@ -155,6 +179,10 @@ vt_drmfb_blank(struct vt_device *vd, term_color_t color)
+ 	int x1, y1, x2, y2;
+ 
+ 	fbio = vd->vd_softc;
++	if (vt_drmfb_direct(fbio)) {
++		vt_fb_blank(vd, color);
++		return;
++	}
+ 	info = to_linux_fb_info(fbio);
+ 
+ 	x1 = info->var.xoffset;
+@@ -177,6 +205,11 @@ vt_drmfb_bitblt_bitmap(struct vt_device *vd, const struct vt_window *vw,
+ 	uint32_t vt_width;
+ 
+ 	fbio = vd->vd_softc;
++	if (vt_drmfb_direct(fbio)) {
++		vt_fb_bitblt_bitmap(vd, vw, pattern, mask, width, height, x, y,
++		    fg, bg);
++		return;
++	}
+ 	info = to_linux_fb_info(fbio);
+ 	if (info->fbops->fb_imageblit == NULL)
+ 		return;
+@@ -223,6 +256,8 @@ vt_drmfb_bitblt_argb(struct vt_device *vd, const struct vt_window *vw,
+ 	uint32_t vt_width;
+ 
+ 	fbio = vd->vd_softc;
++	if (vt_drmfb_direct(fbio))
++		return (vt_fb_bitblt_argb(vd, vw, argb, width, height, x, y));
+ 	info = to_linux_fb_info(fbio);
+ 	if (info->fbops->fb_imageblit == NULL)
+ 		return (ENOTSUP);
+@@ -375,8 +410,19 @@ vt_drmfb_init(struct vt_device *vd)
+ 		c = bg;
+ 	}
+ 
+-	/* Clear the screen. */
+-	vd->vd_driver->vd_blank(vd, c);
++	/*
++	 * Clear the screen.
++	 *
++	 * NextBSD (E19, E93): not on a graphics boot. The platform expert owns
++	 * the screen there and has painted the boot picture into the
++	 * console's buffer before its first scanout (drm_iofb_console_pre());
++	 * Darwin's IOFramebuffer never clears the console when it takes over.
++	 * When the text console gets the screen it redraws all of it.
++	 * Verbose, single-user and serial boots are text boots and keep the
++	 * clear.
++	 */
++	if (!vt_drmfb_inherit)
++		vd->vd_driver->vd_blank(vd, c);
+ 
+ 	return (CN_INTERNAL);
+ }
+diff --git a/drivers/gpu/drm/vt_drmfb.h b/drivers/gpu/drm/vt_drmfb.h
+index f054883..03d4708 100644
+--- a/drivers/gpu/drm/vt_drmfb.h
++++ b/drivers/gpu/drm/vt_drmfb.h
+@@ -41,4 +41,11 @@ void vt_drmfb_resume(struct vt_device *vd);
+ void vt_drmfb_suspend(struct vt_device *vd);
+ int vt_drmfb_detach(struct fb_info *info);
+ 
++/*
++ * NextBSD (E19, E93): set by linux_fb.c around vt_drmfb_attach() on a
++ * graphics boot, so vt_drmfb_init() keeps the pixels instead of clearing
++ * them: the platform expert owns the screen.
++ */
++extern bool vt_drmfb_inherit;
++
+ #endif /* _DEV_VT_HW_FB_VT_DRMFB_H_ */
+diff --git a/include/drm/drm_iofb.h b/include/drm/drm_iofb.h
+index 3930be2..6cc6ed9 100644
+--- a/include/drm/drm_iofb.h
++++ b/include/drm/drm_iofb.h
+@@ -38,6 +38,36 @@ void	drm_iofb_commit_done(struct drm_atomic_state *old_state);
+ void	drm_iofb_state_changed(struct drm_device *dev);
+ void	drm_iofb_hotplug(struct drm_device *dev);
+ bool	drm_iofb_graphics_boot(void);
++
++/*
++ * The console (graphics boot only; see drm_iofb_freebsd.c). The fbdev
++ * helper's client owns the console's scanout buffer; the platform expert
++ * draws the boot graphics, and vt(4) the text, straight into it.
++ *
++ * drm_iofb_console_attach() makes the helper's buffer the console
++ * candidate and returns the struct fb_info that vt(4) and the platform
++ * expert draw on: a kernel mapping of the scanout buffer itself.
++ * drm_iofb_console_vt_fb() returns that fb_info again (the helper's own
++ * fbio when it isn't the console). drm_iofb_console_detach() reports the
++ * buffer's departure and unmaps it; false when it wasn't the console.
++ * drm_iofb_console_pre()/post() bracket each commit of the helper's
++ * configuration (a mode match): Disable -> BaseAddressChange ->
++ * RefreshBootGraphics before the commit, Enable after it.
++ * drm_iofb_console_clear() clears the console's buffer to black; false
++ * when the helper isn't the console or the buffer is the fbdev one.
++ */
++struct drm_fb_helper;
++/*
++ * These two return a FreeBSD struct fb_info * (<sys/fbio.h>), spelled
++ * void * here because drm_fb_helper.h redefines fb_info as linux_fb_info.
++ */
++void	*drm_iofb_console_attach(struct drm_fb_helper *helper);
++void	*drm_iofb_console_vt_fb(struct drm_fb_helper *helper);
++bool	drm_iofb_console_detach(struct drm_fb_helper *helper);
++bool	drm_iofb_console_pre(struct drm_fb_helper *helper);
++void	drm_iofb_console_post(struct drm_fb_helper *helper, bool open,
++	    int ret);
++bool	drm_iofb_console_clear(struct drm_fb_helper *helper);
+ #endif
+ 
+ #endif /* _DRM_IOFB_H_ */

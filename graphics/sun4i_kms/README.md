@@ -53,8 +53,8 @@ the owner's word for that: HDMI signaling and sound whatever the EDID says,
 assuming no more than 16 bit stereo PCM at 48 kHz. `dev.pcm.N.sink` then starts
 with "forced:". A monitor that only understands DVI may show a wrong picture or
 none; setting it back to 0 over the network returns to what the EDID says.
-With HDMI signaling the TV modes (1080p, 720p) are sent as limited range RGB and
-marked so, as HDMI wants it.
+With HDMI signaling, modes that match a TV timing including the sync polarity are
+sent as limited range RGB and marked so, as HDMI wants it. Others stay full range.
 
 `aw_hdmi_snd.h` is also in nextbsd-kernel-extensions (`AwHDMIAudio/src/`).
 Change both copies together and raise `AW_HDMI_SND_VERSION`.
@@ -69,7 +69,8 @@ Change both copies together and raise `AW_HDMI_SND_VERSION`.
   cannot show.
 - `hw.sun4i_kms.force_hdmi_audio`: 0 (default) or 1, see Sound. In the kernel
   environment it holds from the first mode set on. As a sysctl it acts at once,
-  with a short black screen, and lasts until reboot. It stays in force through
+  with the screen black for a second or two so that the monitor locks on anew,
+  and lasts until reboot. It stays in force through
   hot plug and changes of mode.
 - `kern.vt.fb.modes.HDMI-A-1="1920x1080@60e"`: force the output on when the
   monitor does not signal hot plug either.

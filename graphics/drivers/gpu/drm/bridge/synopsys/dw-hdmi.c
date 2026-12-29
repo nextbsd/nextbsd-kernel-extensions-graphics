@@ -2470,8 +2470,12 @@ static void dw_hdmi_update_sink(struct dw_hdmi *hdmi)
  * DEVIATION: some monitors play sound although their EDID has no CEA block.
  * What the EDID says is kept, so that turning this off returns to it. The
  * link only learns about its signaling in dw_hdmi_setup(), so a live one goes
- * off and on again, as it does when the cable is replugged.
+ * off and on again, as it does when the cable is replugged. It stays off long
+ * enough for the monitor to notice: one that keeps its lock may go on treating
+ * the signal as DVI and play nothing.
  */
+#define DW_HDMI_FORCE_AUDIO_OFF_MS	1000
+
 void dw_hdmi_set_force_audio(struct dw_hdmi *hdmi, bool force)
 {
 	bool was_hdmi, had_audio;
@@ -2484,6 +2488,7 @@ void dw_hdmi_set_force_audio(struct dw_hdmi *hdmi, bool force)
 	if (hdmi->bridge_is_on && (hdmi->sink_is_hdmi != was_hdmi ||
 				   hdmi->sink_has_audio != had_audio)) {
 		dw_hdmi_poweroff(hdmi);
+		msleep(DW_HDMI_FORCE_AUDIO_OFF_MS);
 		dw_hdmi_poweron(hdmi);
 		handle_plugged_change(hdmi, true);
 	}

@@ -27,7 +27,18 @@ static int sun4i_de_atomic_check(struct drm_device *dev,
 	if (ret)
 		return ret;
 
-	return drm_atomic_helper_check_planes(dev, state);
+	ret = drm_atomic_helper_check_planes(dev, state);
+	if (ret)
+		return ret;
+
+	/*
+	 * A pointer that moves must not wait for the page flip that is on its
+	 * way: the display server would stand still for it.
+	 */
+	if (state->legacy_cursor_update)
+		state->async_update = !drm_atomic_helper_async_check(dev, state);
+
+	return 0;
 }
 
 static const struct drm_mode_config_funcs sun4i_de_mode_config_funcs = {

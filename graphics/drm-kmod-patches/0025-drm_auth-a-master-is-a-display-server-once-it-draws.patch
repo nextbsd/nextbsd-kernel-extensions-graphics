@@ -1,0 +1,152 @@
+drm_auth: a DRM master is a display server once it draws
+
+An X server opens and closes the device several times while it looks for its
+driver, and each open makes it DRM master. Patch 0023 told the platform expert
+about every master, so each of those closes counted as a display server that
+exits and gives the screen back: the text console returned and the boot splash
+was blanked. X then copied the black console as its first picture. On a Pine
+A64+ this was six seconds of black before the desktop.
+
+The platform expert now hears of a master with its first SETCRTC that turns a
+CRTC on or its first atomic commit (drm_pe_master_draws()), and of its end only
+if it heard of it before. The splash and its spinner stay until then. A master
+that is dropped and set again has to draw again.
+
+diff --git a/drivers/gpu/drm/drm_atomic_uapi.c b/drivers/gpu/drm/drm_atomic_uapi.c
+index fd36b8f..1fac8b0 100644
+--- a/drivers/gpu/drm/drm_atomic_uapi.c
++++ b/drivers/gpu/drm/drm_atomic_uapi.c
+@@ -41,6 +41,9 @@
+ #include <linux/file.h>
+ 
+ #include "drm_crtc_internal.h"
++#ifdef __FreeBSD__
++#include "drm_internal.h"
++#endif
+ 
+ /**
+  * DOC: overview
+@@ -1420,6 +1423,12 @@ int drm_mode_atomic_ioctl(struct drm_device *dev,
+ 		return -EINVAL;
+ 	}
+ 
++#ifdef __FreeBSD__
++	if (!(arg->flags & DRM_MODE_ATOMIC_TEST_ONLY)) {
++		drm_pe_master_draws(dev);
++	}
++#endif
++
+ 	state = drm_atomic_state_alloc(dev);
+ 	if (!state)
+ 		return -ENOMEM;
+diff --git a/drivers/gpu/drm/drm_auth.c b/drivers/gpu/drm/drm_auth.c
+index cd84e91..9071fc8 100644
+--- a/drivers/gpu/drm/drm_auth.c
++++ b/drivers/gpu/drm/drm_auth.c
+@@ -65,6 +65,26 @@ drm_pe_master_notify(struct drm_device *dev, int acquired)
+ 	EVENTHANDLER_INVOKE(pe_drm_master,
+ 	    dev->dev != NULL ? dev->dev->bsddev : NULL, acquired);
+ }
++
++/*
++ * NextBSD: a master is a display server once it puts a picture of its own on
++ * screen. An X server opens and closes the device several times while it looks
++ * for its driver, and each open makes it master. Told about those, the
++ * platform expert took every close for a display server giving the screen
++ * back and blanked the boot splash seconds before the first picture.
++ *
++ * Not called with modeset locks held: master_mutex comes before them.
++ */
++void
++drm_pe_master_draws(struct drm_device *dev)
++{
++	mutex_lock(&dev->master_mutex);
++	if (dev->master != NULL && !dev->master->pe_drew) {
++		dev->master->pe_drew = true;
++		drm_pe_master_notify(dev, 1);
++	}
++	mutex_unlock(&dev->master_mutex);
++}
+ #endif
+ 
+ /**
+@@ -195,9 +215,6 @@ static void drm_set_master(struct drm_device *dev, struct drm_file *fpriv,
+ 		dev->driver->master_set(dev, fpriv, new_master);
+ 
+ 	fpriv->was_master = true;
+-#ifdef __FreeBSD__
+-	drm_pe_master_notify(dev, 1);
+-#endif
+ }
+ 
+ static int drm_new_set_master(struct drm_device *dev, struct drm_file *fpriv)
+@@ -334,11 +351,19 @@ out_unlock:
+ static void drm_drop_master(struct drm_device *dev,
+ 			    struct drm_file *fpriv)
+ {
++#ifdef __FreeBSD__
++	bool drew = dev->master->pe_drew;
++
++	/* It has to draw again after it becomes master again. */
++	dev->master->pe_drew = false;
++#endif
+ 	if (dev->driver->master_drop)
+ 		dev->driver->master_drop(dev, fpriv);
+ 	drm_master_put(&dev->master);
+ #ifdef __FreeBSD__
+-	drm_pe_master_notify(dev, 0);
++	if (drew) {
++		drm_pe_master_notify(dev, 0);
++	}
+ #endif
+ }
+ 
+diff --git a/drivers/gpu/drm/drm_crtc.c b/drivers/gpu/drm/drm_crtc.c
+index 1371a53..8eceb39 100644
+--- a/drivers/gpu/drm/drm_crtc.c
++++ b/drivers/gpu/drm/drm_crtc.c
+@@ -729,6 +729,13 @@ int drm_mode_setcrtc(struct drm_device *dev, void *data,
+ 	}
+ 	drm_dbg_kms(dev, "[CRTC:%d:%s]\n", crtc->base.id, crtc->name);
+ 
++#ifdef __FreeBSD__
++	/* Switching a CRTC off shows nothing. */
++	if (crtc_req->mode_valid) {
++		drm_pe_master_draws(dev);
++	}
++#endif
++
+ 	plane = crtc->primary;
+ 
+ 	/* allow disabling with the primary plane leased */
+diff --git a/drivers/gpu/drm/drm_internal.h b/drivers/gpu/drm/drm_internal.h
+index 41a1585..c099513 100644
+--- a/drivers/gpu/drm/drm_internal.h
++++ b/drivers/gpu/drm/drm_internal.h
+@@ -179,6 +179,8 @@ void drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map);
+ #ifdef __FreeBSD__
+ /* Need to find a proper way to do that */
+ int drm_sysctl_init(struct drm_device *dev);
++/* NextBSD, drm_auth.c */
++void drm_pe_master_draws(struct drm_device *dev);
+ /* NextBSD (graphics#148), linux_fb.c; also in <drm/drm_fb_helper.h>. */
+ void linux_fb_forget_boot_picture(struct drm_device *dev,
+     struct drm_framebuffer *fb);
+diff --git a/include/drm/drm_auth.h b/include/drm/drm_auth.h
+index 5013138..9f453c6 100644
+--- a/include/drm/drm_auth.h
++++ b/include/drm/drm_auth.h
+@@ -127,6 +127,13 @@ struct drm_master {
+ 	 * Protected by &drm_device.mode_config's &drm_mode_config.idr_mutex.
+ 	 */
+ 	struct idr lessee_idr;
++#ifdef __FreeBSD__
++	/*
++	 * NextBSD: the platform expert knows about this master, see
++	 * drm_pe_master_draws(). Protected by &drm_device.master_mutex.
++	 */
++	bool pe_drew;
++#endif
+ };
+ 
+ struct drm_master *drm_master_get(struct drm_master *master);

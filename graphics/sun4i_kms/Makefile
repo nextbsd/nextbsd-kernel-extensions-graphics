@@ -32,6 +32,7 @@ SRCS=	\
 	sun8i_hdmi_phy.c \
 	sun8i_hdmi_phy_clk.c \
 	dw-hdmi.c \
+	dw-hdmi-i2s-audio.c \
 	drm_of.c
 
 # The module-private LinuxKPI.
@@ -50,6 +51,7 @@ SRCS+=	\
 # Ours.
 SRCS+=	\
 	sun4i_kms_newbus.c \
+	sun8i_hdmi_snd.c \
 	aw_de2_bus.c
 AW_BSD_SRCS=	aw_de2_bus.c
 
@@ -112,6 +114,7 @@ CFLAGS.lkpi_newbus.c+=		-DLKPI_NO_IOPORT
 CFLAGS.lkpi_of_graph.c+=	-DLKPI_NO_IOPORT
 CFLAGS.lkpi_regulator.c+=	-DLKPI_NO_IOPORT
 CFLAGS.sun4i_kms_newbus.c+=	-DLKPI_NO_IOPORT
+CFLAGS.sun8i_hdmi_snd.c+=	-DLKPI_NO_IOPORT
 
 CWARNFLAGS += -Wno-pointer-arith -Wno-format -Wno-cast-qual
 CWARNFLAGS += -Wno-void-pointer-to-enum-cast

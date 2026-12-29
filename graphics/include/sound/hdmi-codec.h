@@ -7,7 +7,8 @@
  *
  * Types only, no implementation: there is no ASoC on FreeBSD. The sound(4)
  * driver in vc4_kms/vc4_hdmi_snd.c calls the codec callbacks directly and
- * fills struct hdmi_codec_params itself (#138); the ops/pdata structures stay
+ * fills struct hdmi_codec_params itself (#138), and so does
+ * sun4i_kms/sun8i_hdmi_snd.c for dw-hdmi; the ops/pdata structures stay
  * for upstream's ASoC code, which is not built.
  *
  * Structure layouts follow upstream.
@@ -24,7 +25,15 @@ struct snd_soc_dai;
 struct snd_pcm_substream;
 
 struct hdmi_codec_daifmt {
-	int		fmt;
+	enum {
+		HDMI_I2S,
+		HDMI_RIGHT_J,
+		HDMI_LEFT_J,
+		HDMI_DSP_A,
+		HDMI_DSP_B,
+		HDMI_AC97,
+		HDMI_SPDIF,
+	} fmt;
 	unsigned int	bit_clk_inv:1;
 	unsigned int	frame_clk_inv:1;
 	unsigned int	bit_clk_provider:1;
@@ -58,6 +67,8 @@ typedef void (*hdmi_codec_plugged_cb)(struct device *dev, bool plugged);
 
 struct hdmi_codec_ops {
 	int  (*audio_startup)(struct device *dev, void *data);
+	int  (*hw_params)(struct device *dev, void *data,
+	     struct hdmi_codec_daifmt *fmt, struct hdmi_codec_params *hparms);
 	int  (*prepare)(struct device *dev, void *data,
 	     struct hdmi_codec_daifmt *fmt, struct hdmi_codec_params *hparms);
 	void (*audio_shutdown)(struct device *dev, void *data);

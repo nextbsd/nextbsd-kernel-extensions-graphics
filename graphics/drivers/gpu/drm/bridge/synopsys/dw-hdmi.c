@@ -136,6 +136,9 @@ struct dw_hdmi {
 	unsigned int version;
 
 	struct platform_device *audio;
+#ifdef __FreeBSD__
+	struct dw_hdmi_i2s_audio_data i2s_audio;
+#endif
 	struct platform_device *cec;
 	struct device *dev;
 	struct dw_hdmi_i2c *i2c;
@@ -774,6 +777,34 @@ static u8 *hdmi_audio_get_eld(struct dw_hdmi *hdmi)
 
 	return hdmi->curr_conn->eld;
 }
+
+#ifdef __FreeBSD__
+/* DEVIATION: what sun4i_kms/sun8i_hdmi_snd.c needs to know. */
+struct dw_hdmi_i2s_audio_data *dw_hdmi_get_i2s_audio(struct dw_hdmi *hdmi)
+{
+	return hdmi->i2s_audio.hdmi ? &hdmi->i2s_audio : NULL;
+}
+
+/*
+ * The same flags dw_hdmi_setup() goes by, so this is true exactly when the
+ * link carries sound. Unplugging alone does not make DRM disable the output,
+ * hence the connector status.
+ */
+bool dw_hdmi_get_audio_sink(struct dw_hdmi *hdmi, u8 *eld)
+{
+	bool found;
+
+	mutex_lock(&hdmi->mutex);
+	found = hdmi->curr_conn && hdmi->sink_is_hdmi && hdmi->sink_has_audio &&
+		hdmi->last_connector_result == connector_status_connected;
+	if (found) {
+		memcpy(eld, hdmi->curr_conn->eld, MAX_ELD_BYTES);
+	}
+	mutex_unlock(&hdmi->mutex);
+
+	return found;
+}
+#endif
 
 static void dw_hdmi_gp_audio_enable(struct dw_hdmi *hdmi)
 {
@@ -3564,6 +3595,13 @@ struct dw_hdmi *dw_hdmi_probe(struct platform_device *pdev,
 		audio.read	= hdmi_readb;
 		hdmi->enable_audio = dw_hdmi_i2s_audio_enable;
 		hdmi->disable_audio = dw_hdmi_i2s_audio_disable;
+#ifdef __FreeBSD__
+		/*
+		 * DEVIATION: kept for dw_hdmi_get_i2s_audio(); nothing binds
+		 * to the platform device below.
+		 */
+		hdmi->i2s_audio = audio;
+#endif
 
 		pdevinfo.name = "dw-hdmi-i2s-audio";
 		pdevinfo.data = &audio;

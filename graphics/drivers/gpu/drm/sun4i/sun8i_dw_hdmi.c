@@ -14,6 +14,9 @@
 
 #include "sun8i_dw_hdmi.h"
 #include "sun8i_tcon_top.h"
+#ifdef __FreeBSD__
+#include "sun8i_hdmi_snd.h"
+#endif
 
 static void sun8i_dw_hdmi_encoder_mode_set(struct drm_encoder *encoder,
 					   struct drm_display_mode *mode,
@@ -212,6 +215,16 @@ static int sun8i_dw_hdmi_bind(struct device *dev, struct device *master,
 		goto cleanup_encoder;
 	}
 
+#ifdef __FreeBSD__
+	/* DEVIATION: dw-hdmi's own sound child has nothing to bind to here. */
+	ret = sun8i_hdmi_snd_attach(hdmi);
+	if (ret) {
+		dw_hdmi_unbind(hdmi->hdmi);
+		sun8i_hdmi_phy_deinit(hdmi->phy);
+		goto err_disable_clk_tmds;
+	}
+#endif
+
 	return 0;
 
 cleanup_encoder:
@@ -231,6 +244,9 @@ static void sun8i_dw_hdmi_unbind(struct device *dev, struct device *master,
 {
 	struct sun8i_dw_hdmi *hdmi = dev_get_drvdata(dev);
 
+#ifdef __FreeBSD__
+	sun8i_hdmi_snd_detach(hdmi);
+#endif
 	dw_hdmi_unbind(hdmi->hdmi);
 	sun8i_hdmi_phy_deinit(hdmi->phy);
 	clk_disable_unprepare(hdmi->clk_tmds);

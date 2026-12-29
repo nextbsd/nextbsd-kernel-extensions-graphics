@@ -2,7 +2,7 @@
 
 KMS driver for the display engine of the Allwinner A64: DE2 mixers, TCON and
 the DesignWare HDMI transmitter with its DDC. Packaged as
-`AllwinnerDisplayKMS.kext`. HDMI only; no DSI, LVDS, RGB, CEC or HDMI audio.
+`AllwinnerDisplayKMS.kext`. HDMI only; no DSI, LVDS, RGB or CEC.
 
 The driver is Linux v6.12.85's sun4i-drm, below `graphics/drivers/gpu/drm/`:
 
@@ -14,6 +14,7 @@ The driver is Linux v6.12.85's sun4i-drm, below `graphics/drivers/gpu/drm/`:
 | `sun4i/sun8i_{ui,vi}_scaler.c` | GPL-2.0 only (notice, no SPDX line) |
 | `sun4i/sun8i_{dw_hdmi,hdmi_phy,hdmi_phy_clk}.c` | GPL-2.0+ |
 | `bridge/synopsys/dw-hdmi.c` | GPL-2.0-or-later |
+| `bridge/synopsys/dw-hdmi-i2s-audio.c` | GPL-2.0-only |
 | `drm_of.c` | GPL-2.0-only |
 
 Changes to these files are marked `DEVIATION` or `__FreeBSD__`; apart from
@@ -26,12 +27,31 @@ What this directory adds:
   It also sets the video PLL to 297 MHz once. The mode filter in
   `sun8i_dw_hdmi.c` only lets modes through whose pixel clock divides that.
 - `aw_de2_bus.c`: the bus the mixers and their clock unit sit on.
+- `sun8i_hdmi_snd.c`: sound, in place of Linux's `hdmi-codec`, see below.
 
 `../lkpi` supplies the rest of LinuxKPI: device-tree graph, regmap, regulators
 and the clocks the driver implements itself.
 
 The device tree needs no overlay: the nodes are enabled in the upstream
 `sun50i-a64-pine64-plus` tree.
+
+## Sound
+
+The transmitter's audio side belongs to this driver, as on Linux. It gives its
+HDMI device a `pcm` child and offers it the callbacks of
+`dw-hdmi-i2s-audio.c` through the interface in `aw_hdmi_snd.h`. The sound(4)
+driver for the child, with the I2S controller behind it, is `AwHDMIAudio.kext`
+in nextbsd-kernel-extensions. Neither kext needs the other to load, and the
+order does not matter; without `AwHDMIAudio` there is a picture and no sound.
+
+Sound follows the monitor: signaling comes from its EDID, and clock
+regeneration, infoframe and I2S input are set up again with every mode set.
+
+`aw_hdmi_snd.h` is also in nextbsd-kernel-extensions (`AwHDMIAudio/src/`).
+Change both copies together and raise `AW_HDMI_SND_VERSION`.
+
+`AwHDMIAudio` can also drive the transmitter on U-Boot's picture, with
+`hw.aw_hdmi_audio.standalone=1`. This driver then refuses to start and says so.
 
 ## Tunables
 

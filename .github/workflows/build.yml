@@ -760,7 +760,9 @@ jobs:
           # Self-contained: the vc4_kms step that copies some of the same
           # directories may fail without failing the job.
           mkdir -p $D/drivers/gpu/drm/sun4i $D/drivers/gpu/drm/bridge/synopsys \
-                   $D/include/drm/bridge $D/include/uapi/linux $D/include/kunit
+                   $D/include/drm/bridge $D/include/uapi/linux $D/include/kunit \
+                   $D/include/sound
+          cp $S/include/sound/*.h $D/include/sound/
           cp $S/drivers/gpu/drm/sun4i/* $D/drivers/gpu/drm/sun4i/
           cp $S/drivers/gpu/drm/bridge/synopsys/* $D/drivers/gpu/drm/bridge/synopsys/
           cp $S/drivers/gpu/drm/drm_of.c $D/drivers/gpu/drm/

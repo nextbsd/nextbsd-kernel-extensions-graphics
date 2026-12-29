@@ -97,6 +97,19 @@ env:
   # __FreeBSD_version gate picks a FreeBSD 16 API at NextBSD's 2700000 (README,
   # "drm-kmod and __FreeBSD_version"; nextbsd-kernel#376).
   DRM_KMOD_REF: drm_v6.12.85_3
+  # Build every module with CTF (nextbsd/nextbsd-kernel-extensions-graphics#54,
+  # nextbsd/nextbsd#1145). kmod.mk runs ctfconvert/ctfmerge only when MK_CTF
+  # is on, and the CTF option defaults to off, so an out-of-tree module build
+  # gets none. A kernel build turns it on for its own modules (GENERIC's
+  # `makeoptions WITH_CTF=1`, plus DEBUG=-g, passed down as DEBUG_FLAGS);
+  # this passes the same two to each module make. ctfconvert needs DWARF,
+  # hence DEBUG_FLAGS=-g. With DEBUG_FLAGS set, kmod.mk links <mod>.ko.full,
+  # merges the CTF into it, and writes <mod>.ko with the DWARF stripped
+  # (SPLIT_KERNEL_DEBUG) but .SUNW_ctf kept, so the shipped binary grows by
+  # its CTF only. Without the section, every kext load prints "no .SUNW_ctf
+  # section" / "failed to load CTF" under bootverbose and DTrace cannot see
+  # the module's types.
+  KMOD_CTF_FLAGS: WITH_CTF=yes DEBUG_FLAGS=-g
 
 jobs:
   # EXPERIMENTAL (graphics kext series, step 1): prove the drm-kmod graphics
@@ -207,7 +220,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod -j${NPROC} SYSDIR=${KERNEL_SDK}/sys"
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys"
 
       - name: Collect + list drm-kmod .ko output
         run: |
@@ -289,7 +302,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/drm_extra_helpers -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/drm_extra_helpers -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             2>&1 | tee /tmp/extra-helpers-build.log
           # Stage next to the drm-kmod .ko's so the wrap step finds it (that
           # step's collect ran before this one).
@@ -347,7 +360,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/bochs -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/bochs -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             2>&1 | tee /tmp/bochs-build.log
           cp /tmp/drm-kmod/bochs/bochs.ko /tmp/ko-out/ 2>/dev/null || true
 
@@ -410,7 +423,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/vboxvideo -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/vboxvideo -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             2>&1 | tee /tmp/vboxvideo-build.log
           cp /tmp/drm-kmod/vboxvideo/vboxvideo.ko /tmp/ko-out/ 2>/dev/null || true
 
@@ -476,7 +489,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/linuxkpi_virtio -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/linuxkpi_virtio -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             2>&1 | tee /tmp/linux-virtio-build.log
           cp /tmp/drm-kmod/linuxkpi_virtio/linux_virtio.ko /tmp/ko-out/ 2>/dev/null || true
 
@@ -548,7 +561,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/drm_dma_helpers -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/drm_dma_helpers -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             2>&1 | tee /tmp/dma-helpers-build.log
           cp /tmp/drm-kmod/drm_dma_helpers/drm_dma_helpers.ko /tmp/ko-out/ 2>/dev/null || true
 
@@ -611,7 +624,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/bcm_dvp -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/bcm_dvp -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             > /tmp/dvp-build.log 2>&1 || true
           # Append to the probe log, which IS uploaded as an artifact. The job
           # log is not readable until the whole run completes, so a failure here
@@ -642,7 +655,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/rpi_fw_clocks -j${NPROC} SYSDIR=${KERNEL_SDK}/sys"
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/rpi_fw_clocks -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys"
           cp /tmp/drm-kmod/rpi_fw_clocks/rpi_fw_clocks.ko /tmp/ko-out/
           ls -l /tmp/ko-out/rpi_fw_clocks.ko && echo "    *** rpi_fw_clocks.ko BUILT ***"
 
@@ -682,7 +695,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -k -C /tmp/drm-kmod/vc4_kms -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -k -C /tmp/drm-kmod/vc4_kms -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             > /tmp/vc4kms-probe.log 2>&1
           echo "build exit: $?"
           exit 0
@@ -751,7 +764,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/bcm2712_pm -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/bcm2712_pm -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             > /tmp/pm-build.log 2>&1 || true
           { echo "=== bcm2712_pm build ==="; cat /tmp/pm-build.log; } >> /tmp/v3d-probe.log 2>/dev/null || true
           grep -E "error:" /tmp/pm-build.log | head -10 || true
@@ -783,7 +796,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -k -C /tmp/drm-kmod/v3d -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -k -C /tmp/drm-kmod/v3d -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             > /tmp/v3d-probe.log 2>&1
           echo "build exit: $?"
           cp /tmp/drm-kmod/v3d/v3d.ko /tmp/ko-out/ 2>/dev/null || true
@@ -850,7 +863,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/drm_shmem_helpers -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/drm_shmem_helpers -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             2>&1 | tee /tmp/shmem-helpers-build.log
           cp /tmp/drm-kmod/drm_shmem_helpers/drm_shmem_helpers.ko /tmp/ko-out/ 2>/dev/null || true
 
@@ -911,7 +924,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/virtio_gpu_drm -j${NPROC} SYSDIR=${KERNEL_SDK}/sys" \
+            buildenv BUILDENV_SHELL="make -C /tmp/drm-kmod/virtio_gpu_drm -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
             2>&1 | tee /tmp/virtio-gpu-build.log
           cp /tmp/drm-kmod/virtio_gpu_drm/virtio_gpu_drm.ko /tmp/ko-out/ 2>/dev/null || true
 
@@ -990,7 +1003,7 @@ jobs:
           ./tools/build/make.py \
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
-            buildenv BUILDENV_SHELL="make -k -C /tmp/drm-kmod/vmwgfx -j${NPROC} SYSDIR=${KERNEL_SDK}/sys VMWGFX_PROBE=1" \
+            buildenv BUILDENV_SHELL="make -k -C /tmp/drm-kmod/vmwgfx -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys VMWGFX_PROBE=1" \
             > /tmp/vmwgfx-probe.log 2>&1
           echo "build exit: $?"
           # Which objects exist is the per-file truth; record it in the log so

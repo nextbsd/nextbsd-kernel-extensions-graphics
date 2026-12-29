@@ -749,6 +749,48 @@ jobs:
           path: /tmp/vc4kms-probe.log
           if-no-files-found: ignore
 
+      - name: Build sun4i_kms.ko (Allwinner A64 display engine)
+        # DE2 mixers, TCON and DesignWare HDMI from Linux. Gates: the kext is
+        # the only KMS driver for its board, so a missing .ko is a regression.
+        if: matrix.target == 'arm64'
+        run: |
+          set +e
+          D=/tmp/drm-kmod
+          S=nbkm-tools/graphics
+          # Self-contained: the vc4_kms step that copies some of the same
+          # directories may fail without failing the job.
+          mkdir -p $D/drivers/gpu/drm/sun4i $D/drivers/gpu/drm/bridge/synopsys \
+                   $D/include/drm/bridge $D/include/uapi/linux $D/include/kunit
+          cp $S/drivers/gpu/drm/sun4i/* $D/drivers/gpu/drm/sun4i/
+          cp $S/drivers/gpu/drm/bridge/synopsys/* $D/drivers/gpu/drm/bridge/synopsys/
+          cp $S/drivers/gpu/drm/drm_of.c $D/drivers/gpu/drm/
+          cp $S/include/linux/*.h $D/include/linux/
+          cp $S/include/drm/*.h $D/include/drm/
+          cp $S/include/drm/bridge/*.h $D/include/drm/bridge/
+          cp $S/include/uapi/linux/*.h $D/include/uapi/linux/
+          cp $S/include/kunit/*.h $D/include/kunit/
+          [ -d $D/lkpi ] || cp -R $S/lkpi $D/
+          cp -R $S/sun4i_kms $D/
+          NPROC=$(nproc)
+          cd /usr/src
+          ./tools/build/make.py \
+            --cross-bindir="${CROSS_BINDIR}" \
+            TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
+            buildenv BUILDENV_SHELL="make -k -C $D/sun4i_kms -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
+            > /tmp/sun4i-kms-build.log 2>&1
+          echo "build exit: $?"
+          grep -E '(error|warning):' /tmp/sun4i-kms-build.log | sort | uniq -c | head -60
+          cp $D/sun4i_kms/sun4i_kms.ko /tmp/ko-out/
+
+      - name: Upload sun4i_kms build log
+        if: always() && matrix.target == 'arm64'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sun4i-kms-build-log
+          path: /tmp/sun4i-kms-build.log
+          if-no-files-found: ignore
+
       - name: Build bcm2712_pm.ko (V3D reset line, #66)
         # v3d@2000000 takes "resets = <&pm 0>" and nothing could satisfy it.
         # That is not cosmetic: v3d's probe falls back to mapping a "bridge"
@@ -1223,7 +1265,7 @@ jobs:
           # does not. A generator reading the driver would confidently emit a
           # personality that never matches the hardware it was generated for.
           # So the strings are checked in, and both spellings are listed.
-          for src in graphics/vc4_kms/VideoCore6KMS graphics/bcm_dvp/BcmDVP graphics/v3d/V3D graphics/bcm2712_pm/BcmPM; do
+          for src in graphics/vc4_kms/VideoCore6KMS graphics/bcm_dvp/BcmDVP graphics/v3d/V3D graphics/bcm2712_pm/BcmPM graphics/sun4i_kms/AllwinnerDisplayKMS; do
             f="nbkm-tools/${src}.iokitpersonalities"
             [ -f "$f" ] && cp "$f" "pers/$(basename "$src").iokitpersonalities"
           done
@@ -1387,6 +1429,15 @@ jobs:
                  -l org.nextbsd.driver.RpiFirmwareClocks \
                  -p pers/VideoCore6KMS.iokitpersonalities \
                  "$KO/vc4_kms.ko" VideoCore6KMS org.nextbsd.driver.VideoCore6KMS
+          fi
+          # AllwinnerDisplayKMS -- the display engine of the Allwinner A64. Its
+          # clocks, resets and regulators all come from drivers in the kernel.
+          if [ -f "$KO/sun4i_kms.ko" ]; then
+            "$K" -o "$O" -l org.nextbsd.kpi.IOGraphics -l org.nextbsd.kpi.DMABuf \
+                 -l org.nextbsd.kpi.IOGraphicsDMA \
+                 -l org.nextbsd.kpi.IOGraphicsExtras \
+                 -p pers/AllwinnerDisplayKMS.iokitpersonalities \
+                 "$KO/sun4i_kms.ko" AllwinnerDisplayKMS org.nextbsd.driver.AllwinnerDisplayKMS
           fi
           # RpiFirmwareClocks -- the provider for /soc/firmware/clocks (#51).
           # Not a graphics driver, but the vc4 display pipeline cannot produce

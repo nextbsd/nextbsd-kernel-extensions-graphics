@@ -77,6 +77,9 @@
 #define	component_master_add_with_match	LKPI_SYM(component_master_add_with_match)
 #define	component_master_del	LKPI_SYM(component_master_del)
 #define	component_compare_dev	LKPI_SYM(component_compare_dev)
+#define	component_match_add_release	LKPI_SYM(component_match_add_release)
+#define	component_compare_of	LKPI_SYM(component_compare_of)
+#define	component_release_of	LKPI_SYM(component_release_of)
 #include <linux/device.h>
 
 struct component_ops {
@@ -120,6 +123,17 @@ void	component_match_add(struct device *master, struct component_match **match,
 	    int (*compare)(struct device *, void *), void *data);
 
 int	component_compare_dev(struct device *dev, void *data);
+
+/*
+ * The same with a function that lets go of `data` when the match list does.
+ * The _of pair is for device-tree nodes.
+ */
+void	component_match_add_release(struct device *master,
+	    struct component_match **match,
+	    void (*release)(struct device *, void *),
+	    int (*compare)(struct device *, void *), void *data);
+int	component_compare_of(struct device *dev, void *data);
+void	component_release_of(struct device *dev, void *data);
 
 int	component_master_add_with_match(struct device *master,
 	    const struct component_master_ops *ops, struct component_match *match);

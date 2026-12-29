@@ -116,6 +116,27 @@ platform_get_resource_byname(struct platform_device *pdev, unsigned int type,
 	return (res);
 }
 
+/* platform_get_resource(): the same bank by its position in reg. */
+struct resource *
+platform_get_resource(struct platform_device *pdev, unsigned int type,
+    unsigned int num)
+{
+	struct resource *res;
+	uint64_t start, len;
+
+	if (pdev == NULL || type != IORESOURCE_MEM) {
+		return (NULL);
+	}
+	if (lkpi_of_reg_by_index(pdev, (int)num, &start, &len) != 0) {
+		return (NULL);
+	}
+
+	res = malloc(sizeof(*res), M_DEVBUF, M_WAITOK | M_ZERO);
+	res->start = (resource_size_t)start;
+	res->end = (resource_size_t)(start + len - 1);
+	return (res);
+}
+
 /*
  * devm_platform_ioremap_resource_byname() (v3d, #66): resolve the bank name
  * through reg-names, then map it by the index that lookup produced. The

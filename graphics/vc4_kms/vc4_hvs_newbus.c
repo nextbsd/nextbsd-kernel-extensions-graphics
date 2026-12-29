@@ -7,7 +7,7 @@
  * firmware to program, and the one whose SET_PLANE the 2712 firmware refuses
  * (#48) -- programming it directly is what puts correct pixels on screen.
  *
- * All the work is in vc4_newbus.c; this is the DEVMETHOD table and the name.
+ * All the work is in lkpi_newbus.c; this is the DEVMETHOD table and the name.
  * vc4_hvs_driver is non-static in the vendored source, so its .probe and
  * .remove_new are reachable without editing that file.
  */
@@ -19,7 +19,7 @@
 
 #include <linux/platform_device.h>
 
-#include "vc4_newbus.h"
+#include "lkpi_newbus.h"
 
 extern struct platform_driver vc4_hvs_driver;
 
@@ -27,21 +27,21 @@ static int
 vc4_hvs_newbus_probe(device_t dev)
 {
 
-	return (vc4_newbus_probe(dev, &vc4_hvs_driver, "BCM2712 Hardware Video Scaler"));
+	return (lkpi_newbus_probe(dev, &vc4_hvs_driver, "BCM2712 Hardware Video Scaler"));
 }
 
 static int
 vc4_hvs_newbus_attach(device_t dev)
 {
 
-	return (vc4_newbus_attach(dev, &vc4_hvs_driver, "vc4_hvs"));
+	return (lkpi_newbus_attach(dev, &vc4_hvs_driver, "vc4_hvs"));
 }
 
 static int
 vc4_hvs_newbus_detach(device_t dev)
 {
 
-	return (vc4_newbus_detach(dev, &vc4_hvs_driver));
+	return (lkpi_newbus_detach(dev, &vc4_hvs_driver));
 }
 
 static device_method_t vc4_hvs_newbus_methods[] = {
@@ -54,7 +54,7 @@ static device_method_t vc4_hvs_newbus_methods[] = {
 static driver_t vc4_hvs_newbus_driver = {
 	"vc4_hvs",
 	vc4_hvs_newbus_methods,
-	sizeof(struct vc4_newbus_softc),
+	sizeof(struct lkpi_newbus_softc),
 };
 
 /*

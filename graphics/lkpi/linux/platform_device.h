@@ -102,12 +102,15 @@
 #define	lkpi_platform_device_unregister	LKPI_SYM(lkpi_platform_device_unregister)
 #define	platform_find_device_by_driver	LKPI_SYM(platform_find_device_by_driver)
 #define	platform_get_resource_byname	LKPI_SYM(platform_get_resource_byname)
+#define	platform_get_resource	LKPI_SYM(platform_get_resource)
+#define	of_find_device_by_node	LKPI_SYM(of_find_device_by_node)
 #define	lkpi_platform_get_irq	LKPI_SYM(lkpi_platform_get_irq)
 #define	lkpi_platform_get_irq_byname	LKPI_SYM(lkpi_platform_get_irq_byname)
 #define	lkpi_platform_ioremap_resource	LKPI_SYM(lkpi_platform_ioremap_resource)
 #define	lkpi_platform_ioremap_resource_byname	LKPI_SYM(lkpi_platform_ioremap_resource_byname)
 #include <linux/kernel.h>
 #include <linux/device.h>
+#include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/pm_runtime.h>
 
@@ -245,6 +248,10 @@ platform_set_drvdata(struct platform_device *pdev, void *data)
 struct resource *platform_get_resource_byname(struct platform_device *pdev,
 	    unsigned int type, const char *name);
 
+/* The same by index. */
+struct resource *platform_get_resource(struct platform_device *pdev,
+	    unsigned int type, unsigned int num);
+
 int	lkpi_platform_get_irq(struct platform_device *pdev, unsigned int num);
 int	lkpi_platform_get_irq_byname(struct platform_device *pdev,
 	    const char *name);
@@ -356,6 +363,10 @@ void	lkpi_platform_device_unregister(struct platform_device *pdev);
 struct device *platform_find_device_by_driver(struct device *start,
 	    const struct lkpi_driver *drv);
 
+/* The attached device of a tree node; release it with put_device(). */
+struct device_node;
+struct platform_device *of_find_device_by_node(struct device_node *np);
+
 static __inline int platform_driver_register(struct platform_driver *pdrv);
 static __inline void platform_driver_unregister(struct platform_driver *pdrv);
 
@@ -425,6 +436,33 @@ platform_device_register(struct platform_device *pdev)
 {
 	pr_debug("%s: TODO\n", __func__);
 	return (0);
+}
+
+/*
+ * A driver creating a child device for another driver to bind to, the way
+ * dw-hdmi hands its sound and CEC halves to theirs. No such drivers exist
+ * here, so it fails, and callers go on without the child.
+ */
+#define	PLATFORM_DEVID_NONE	(-1)
+#define	PLATFORM_DEVID_AUTO	(-2)
+
+struct resource;
+struct platform_device_info {
+	struct device		*parent;
+	const char		*name;
+	int			id;
+	const struct resource	*res;
+	unsigned int		num_res;
+	const void		*data;
+	size_t			size_data;
+	uint64_t		dma_mask;
+};
+
+static __inline struct platform_device *
+platform_device_register_full(const struct platform_device_info *info __unused)
+{
+
+	return (ERR_PTR(-ENODEV));
 }
 
 static __inline void

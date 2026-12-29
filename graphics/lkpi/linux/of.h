@@ -93,6 +93,15 @@
 #define	of_device_is_compatible	LKPI_SYM(of_device_is_compatible)
 #define	of_device_get_match_data	LKPI_SYM(of_device_get_match_data)
 #define	of_dma_configure	LKPI_SYM(of_dma_configure)
+#define	lkpi_of_node_intern	LKPI_SYM(lkpi_of_node_intern)
+#define	of_match_node	LKPI_SYM(of_match_node)
+#define	of_node_name_eq	LKPI_SYM(of_node_name_eq)
+#define	of_get_next_child	LKPI_SYM(of_get_next_child)
+#define	of_get_next_available_child	LKPI_SYM(of_get_next_available_child)
+#define	of_get_child_count	LKPI_SYM(of_get_child_count)
+#define	of_get_available_child_count	LKPI_SYM(of_get_available_child_count)
+#define	of_property_read_u32	LKPI_SYM(of_property_read_u32)
+#define	of_property_read_string_index	LKPI_SYM(of_property_read_string_index)
 #include <linux/kobject.h>
 #include <linux/types.h>
 
@@ -129,7 +138,8 @@ void of_node_put(struct device_node *np);
  * These walk the live OF tree rather than a driver's own node, which is what a
  * display driver needs to find the HVS and HDMI controllers from a CRTC.
  *
- * Each returns a node the caller owns and must release with of_node_put().
+ * Callers release what they get with of_node_put(), as on Linux; see
+ * lkpi_of_node_intern() for why that does nothing.
  */
 struct device_node *of_find_compatible_node(struct device_node *from,
     const char *type, const char *compat);
@@ -200,9 +210,43 @@ int	 of_property_match_string(const struct device_node *np,
  */
 struct i2c_adapter;
 struct i2c_adapter *of_find_i2c_adapter_by_node(struct device_node *np);
+/* On Linux this one also holds the adapter's module, which has no meaning here. */
+#define	of_get_i2c_adapter_by_node(np)	of_find_i2c_adapter_by_node(np)
 
 
 /* Is the (valueless) property present? */
 bool	of_property_read_bool(const struct device_node *np, const char *name);
+
+#define	of_property_present(np, name)	of_property_read_bool((np), (name))
+
+/*
+ * The one struct device_node of a tree node. Linux drivers compare nodes by
+ * pointer, so two lookups that reach the same node have to return the same
+ * pointer. Nodes live until the module goes; of_node_get() and of_node_put()
+ * therefore have nothing to count.
+ */
+struct device_node *lkpi_of_node_intern(intptr_t node);
+
+const struct of_device_id *of_match_node(const struct of_device_id *matches,
+	    const struct device_node *np);
+bool	 of_node_name_eq(const struct device_node *np, const char *name);
+struct device_node *of_get_next_child(const struct device_node *np,
+	    struct device_node *prev);
+struct device_node *of_get_next_available_child(const struct device_node *np,
+	    struct device_node *prev);
+int	 of_get_child_count(const struct device_node *np);
+int	 of_get_available_child_count(const struct device_node *np);
+int	 of_property_read_u32(const struct device_node *np, const char *name,
+	    uint32_t *valp);
+int	 of_property_read_string_index(const struct device_node *np,
+	    const char *name, int index, const char **strp);
+
+#define	for_each_child_of_node(parent, child)				\
+	for (child = of_get_next_child(parent, NULL); child != NULL;	\
+	    child = of_get_next_child(parent, child))
+#define	for_each_available_child_of_node(parent, child)			\
+	for (child = of_get_next_available_child(parent, NULL);		\
+	    child != NULL;						\
+	    child = of_get_next_available_child(parent, child))
 
 #endif

@@ -15,6 +15,7 @@
 #include <linux/component.h>
 #include <linux/device.h>
 #include <linux/errno.h>
+#include <linux/of.h>
 
 struct lkpi_component {
 	TAILQ_ENTRY(lkpi_component)	link;
@@ -52,6 +53,7 @@ static void lkpi_try_bind_masters(void);
 struct lkpi_match_entry {
 	TAILQ_ENTRY(lkpi_match_entry)	link;
 	int			      (*compare)(struct device *, void *);
+	void			      (*release)(struct device *, void *);
 	void			       *data;
 };
 
@@ -203,8 +205,17 @@ component_bind_all(struct device *master, void *master_data)
 			if (c->bound || !e->compare(c->dev, e->data))
 				continue;
 			error = c->ops->bind(c->dev, master, master_data);
-			if (error != 0)
+			if (error != 0) {
+				/*
+				 * As upstream: the master cleans up after
+				 * itself and frees master_data, so nothing may
+				 * stay bound to it.
+				 */
+				printf("lkpi component: %s failed to bind: %d\n",
+				    dev_name(c->dev), error);
+				component_unbind_all(master, master_data);
 				return (error);
+			}
 			c->bound = true;
 			c->master = master;
 			c->master_data = master_data;
@@ -265,10 +276,33 @@ component_compare_dev(struct device *dev, void *data)
 	return (dev == (struct device *)data);
 }
 
+/* Relies on one struct device_node per tree node, see <linux/of.h>. */
+int
+component_compare_of(struct device *dev, void *data)
+{
+
+	return (dev_of_node(dev) == (struct device_node *)data);
+}
+
 void
-component_match_add(struct device *master __unused,
-    struct component_match **match, int (*compare)(struct device *, void *),
-    void *data)
+component_release_of(struct device *dev __unused, void *data)
+{
+
+	of_node_put(data);
+}
+
+void
+component_match_add(struct device *master, struct component_match **match,
+    int (*compare)(struct device *, void *), void *data)
+{
+
+	component_match_add_release(master, match, NULL, compare, data);
+}
+
+void
+component_match_add_release(struct device *master __unused,
+    struct component_match **match, void (*release)(struct device *, void *),
+    int (*compare)(struct device *, void *), void *data)
 {
 	struct lkpi_match_entry *e;
 
@@ -283,6 +317,7 @@ component_match_add(struct device *master __unused,
 	e = malloc(sizeof(*e), M_DEVBUF, M_NOWAIT | M_ZERO);
 	if (e == NULL)
 		return;
+	e->release = release;
 	e->compare = compare;
 	e->data = data;
 	TAILQ_INSERT_TAIL(&(*match)->entries, e, link);
@@ -412,6 +447,9 @@ component_master_del(struct device *master, const struct component_master_ops *o
 		if (m->match != NULL) {
 			TAILQ_FOREACH_SAFE(e, &m->match->entries, link, etmp) {
 				TAILQ_REMOVE(&m->match->entries, e, link);
+				if (e->release != NULL) {
+					e->release(master, e->data);
+				}
 				free(e, M_DEVBUF);
 			}
 			free(m->match, M_DEVBUF);

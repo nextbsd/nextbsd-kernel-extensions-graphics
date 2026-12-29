@@ -46,6 +46,15 @@ order does not matter; without `AwHDMIAudio` there is a picture and no sound.
 
 Sound follows the monitor: signaling comes from its EDID, and clock
 regeneration, infoframe and I2S input are set up again with every mode set.
+A monitor whose EDID offers no sound gets DVI signaling and none.
+
+Some monitors play sound all the same. `hw.sun4i_kms.force_hdmi_audio=1` is
+the owner's word for that: HDMI signaling and sound whatever the EDID says,
+assuming no more than 16 bit stereo PCM at 48 kHz. `dev.pcm.N.sink` then starts
+with "forced:". A monitor that only understands DVI may show a wrong picture or
+none; setting it back to 0 over the network returns to what the EDID says.
+With HDMI signaling the TV modes (1080p, 720p) are sent as limited range RGB and
+marked so, as HDMI wants it.
 
 `aw_hdmi_snd.h` is also in nextbsd-kernel-extensions (`AwHDMIAudio/src/`).
 Change both copies together and raise `AW_HDMI_SND_VERSION`.
@@ -58,6 +67,10 @@ Change both copies together and raise `AW_HDMI_SND_VERSION`.
 - `hw.sun4i_kms.noedid_height`: preferred height for a monitor that gives no
   EDID. 1080 (default), 720, or 0 to leave it to DRM, whose modes the driver
   cannot show.
+- `hw.sun4i_kms.force_hdmi_audio`: 0 (default) or 1, see Sound. In the kernel
+  environment it holds from the first mode set on. As a sysctl it acts at once,
+  with a short black screen, and lasts until reboot. It stays in force through
+  hot plug and changes of mode.
 - `kern.vt.fb.modes.HDMI-A-1="1920x1080@60e"`: force the output on when the
   monitor does not signal hot plug either.
 

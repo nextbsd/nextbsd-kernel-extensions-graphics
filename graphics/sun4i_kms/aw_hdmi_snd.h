@@ -23,7 +23,7 @@
 #include <sys/types.h>
 
 #define	AW_HDMI_SND_MAGIC	0x41574853	/* "AWHS" */
-#define	AW_HDMI_SND_VERSION	1
+#define	AW_HDMI_SND_VERSION	2
 
 /* Rates as in a CEA-861 short audio descriptor. */
 #define	AW_HDMI_SND_RATE_32000	0x01
@@ -39,6 +39,8 @@ struct aw_hdmi_snd_sink {
 	uint32_t	channels;
 	uint32_t	rates;
 	uint32_t	widths;
+	/* The owner's word, not the sink's: its EDID offers no sound. */
+	bool		forced;
 };
 
 typedef void aw_hdmi_snd_changed_t(void *arg);

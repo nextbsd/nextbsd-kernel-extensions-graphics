@@ -22,6 +22,7 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
+#include <sys/sysctl.h>
 
 #include <linux/device.h>
 #include <linux/slab.h>
@@ -38,6 +39,8 @@
 #include "aw_hdmi_snd.h"
 #include "sun8i_hdmi_snd.h"
 
+SYSCTL_DECL(_hw_sun4i_kms);
+
 struct sun8i_hdmi_snd {
 	struct aw_hdmi_snd_args		args;
 	device_t			child;
@@ -47,6 +50,8 @@ struct sun8i_hdmi_snd {
 	struct mtx			mtx;
 	aw_hdmi_snd_changed_t		*changed;
 	void				*changed_arg;
+	struct sysctl_ctx_list		sysctl_ctx;
+	int				force_audio;
 };
 
 static int
@@ -97,11 +102,20 @@ sun8i_hdmi_snd_sink(void *arg, struct aw_hdmi_snd_sink *sink)
 	struct sun8i_hdmi_snd *snd = arg;
 	uint8_t eld[MAX_ELD_BYTES];
 	const uint8_t *sad;
+	bool forced;
 	int i;
 
 	memset(sink, 0, sizeof(*sink));
-	if (!dw_hdmi_get_audio_sink(snd->hdmi, eld)) {
+	if (!dw_hdmi_get_audio_sink(snd->hdmi, eld, &forced)) {
 		return (false);
+	}
+	if (forced) {
+		/* Nothing is known, so only what is really sent. */
+		sink->forced = true;
+		sink->channels = 2;
+		sink->rates = AW_HDMI_SND_RATE_48000;
+		sink->widths = AW_HDMI_SND_WIDTH_16;
+		return (true);
 	}
 	/*
 	 * CEA-861 basic audio, which every sink that takes sound at all has to
@@ -178,6 +192,25 @@ sun8i_hdmi_snd_plugged(struct device *dev, bool plugged)
 	mtx_unlock(&snd->mtx);
 }
 
+static int
+sun8i_hdmi_snd_sysctl_force(SYSCTL_HANDLER_ARGS)
+{
+	struct sun8i_hdmi_snd *snd = arg1;
+	int error, force;
+
+	force = snd->force_audio;
+	error = sysctl_handle_int(oidp, &force, 0, req);
+	if (error != 0 || req->newptr == NULL) {
+		return (error);
+	}
+	if (force != 0 && force != 1) {
+		return (EINVAL);
+	}
+	snd->force_audio = force;
+	dw_hdmi_set_force_audio(snd->hdmi, force != 0);
+	return (0);
+}
+
 int
 sun8i_hdmi_snd_attach(struct sun8i_dw_hdmi *hdmi)
 {
@@ -203,6 +236,16 @@ sun8i_hdmi_snd_attach(struct sun8i_dw_hdmi *hdmi)
 	snd->args.hdmi = snd;
 	mtx_init(&snd->mtx, "sun8i_hdmi_snd", NULL, MTX_DEF);
 	hdmi->snd = snd;
+	/* Before the first mode set, so that one already goes by it. */
+	TUNABLE_INT_FETCH("hw.sun4i_kms.force_hdmi_audio", &snd->force_audio);
+	snd->force_audio = snd->force_audio != 0;
+	dw_hdmi_set_force_audio(snd->hdmi, snd->force_audio != 0);
+	sysctl_ctx_init(&snd->sysctl_ctx);
+	SYSCTL_ADD_PROC(&snd->sysctl_ctx,
+	    SYSCTL_STATIC_CHILDREN(_hw_sun4i_kms), OID_AUTO,
+	    "force_hdmi_audio", CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_NOFETCH |
+	    CTLFLAG_MPSAFE, snd, 0, sun8i_hdmi_snd_sysctl_force, "I",
+	    "1: HDMI signaling with sound even if the EDID does not offer it");
 	dw_hdmi_i2s_ops.hook_plugged_cb(hdmi->dev, audio,
 	    sun8i_hdmi_snd_plugged, hdmi->dev);
 
@@ -250,6 +293,7 @@ sun8i_hdmi_snd_detach(struct sun8i_dw_hdmi *hdmi)
 		}
 	}
 	dw_hdmi_i2s_ops.hook_plugged_cb(hdmi->dev, snd->audio, NULL, NULL);
+	sysctl_ctx_free(&snd->sysctl_ctx);
 	hdmi->snd = NULL;
 	mtx_destroy(&snd->mtx);
 	kfree(snd);

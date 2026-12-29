@@ -163,6 +163,12 @@ struct dw_hdmi {
 	void __iomem *regs;
 	bool sink_is_hdmi;
 	bool sink_has_audio;
+#ifdef __FreeBSD__
+	/* DEVIATION: see dw_hdmi_set_force_audio(). */
+	bool edid_is_hdmi;
+	bool edid_has_audio;
+	bool force_audio;
+#endif
 
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *default_state;
@@ -790,7 +796,7 @@ struct dw_hdmi_i2s_audio_data *dw_hdmi_get_i2s_audio(struct dw_hdmi *hdmi)
  * link carries sound. Unplugging alone does not make DRM disable the output,
  * hence the connector status.
  */
-bool dw_hdmi_get_audio_sink(struct dw_hdmi *hdmi, u8 *eld)
+bool dw_hdmi_get_audio_sink(struct dw_hdmi *hdmi, u8 *eld, bool *forced)
 {
 	bool found;
 
@@ -799,6 +805,7 @@ bool dw_hdmi_get_audio_sink(struct dw_hdmi *hdmi, u8 *eld)
 		hdmi->last_connector_result == connector_status_connected;
 	if (found) {
 		memcpy(eld, hdmi->curr_conn->eld, MAX_ELD_BYTES);
+		*forced = !hdmi->edid_is_hdmi || !hdmi->edid_has_audio;
 	}
 	mutex_unlock(&hdmi->mutex);
 
@@ -2452,6 +2459,38 @@ static void dw_hdmi_update_power(struct dw_hdmi *hdmi)
 	}
 }
 
+#ifdef __FreeBSD__
+static void dw_hdmi_update_sink(struct dw_hdmi *hdmi)
+{
+	hdmi->sink_is_hdmi = hdmi->edid_is_hdmi || hdmi->force_audio;
+	hdmi->sink_has_audio = hdmi->edid_has_audio || hdmi->force_audio;
+}
+
+/*
+ * DEVIATION: some monitors play sound although their EDID has no CEA block.
+ * What the EDID says is kept, so that turning this off returns to it. The
+ * link only learns about its signaling in dw_hdmi_setup(), so a live one goes
+ * off and on again, as it does when the cable is replugged.
+ */
+void dw_hdmi_set_force_audio(struct dw_hdmi *hdmi, bool force)
+{
+	bool was_hdmi, had_audio;
+
+	mutex_lock(&hdmi->mutex);
+	was_hdmi = hdmi->sink_is_hdmi;
+	had_audio = hdmi->sink_has_audio;
+	hdmi->force_audio = force;
+	dw_hdmi_update_sink(hdmi);
+	if (hdmi->bridge_is_on && (hdmi->sink_is_hdmi != was_hdmi ||
+				   hdmi->sink_has_audio != had_audio)) {
+		dw_hdmi_poweroff(hdmi);
+		dw_hdmi_poweron(hdmi);
+		handle_plugged_change(hdmi, true);
+	}
+	mutex_unlock(&hdmi->mutex);
+}
+#endif
+
 /*
  * Adjust the detection of RXSENSE according to whether we have a forced
  * connection mode enabled, or whether we have been disabled.  There is
@@ -2507,8 +2546,16 @@ static const struct drm_edid *dw_hdmi_edid_read(struct dw_hdmi *hdmi,
 	dev_dbg(hdmi->dev, "got edid: width[%d] x height[%d]\n",
 		edid->width_cm, edid->height_cm);
 
+#ifdef __FreeBSD__
+	mutex_lock(&hdmi->mutex);
+	hdmi->edid_is_hdmi = drm_detect_hdmi_monitor(edid);
+	hdmi->edid_has_audio = drm_detect_monitor_audio(edid);
+	dw_hdmi_update_sink(hdmi);
+	mutex_unlock(&hdmi->mutex);
+#else
 	hdmi->sink_is_hdmi = drm_detect_hdmi_monitor(edid);
 	hdmi->sink_has_audio = drm_detect_monitor_audio(edid);
+#endif
 
 	return drm_edid;
 }

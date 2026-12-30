@@ -46,6 +46,8 @@ order does not matter; without `AwHDMIAudio` there is a picture and no sound.
 
 Sound follows the monitor: signaling comes from its EDID, and clock
 regeneration, infoframe and I2S input are set up again with every mode set.
+Each time the driver checks that the transmitter sees the I2S clock and resets
+its input until it does.
 A monitor whose EDID offers no sound gets DVI signaling and none.
 
 Some monitors play sound all the same. `hw.sun4i_kms.force_hdmi_audio=1` is

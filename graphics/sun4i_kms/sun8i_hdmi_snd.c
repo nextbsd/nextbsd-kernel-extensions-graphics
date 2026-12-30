@@ -24,6 +24,7 @@
 #include <sys/mutex.h>
 #include <sys/sysctl.h>
 
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/slab.h>
 
@@ -33,11 +34,15 @@
 
 #include <sound/hdmi-codec.h>
 
+#include "dw-hdmi.h"
 #include "dw-hdmi-audio.h"
 #include "sun8i_dw_hdmi.h"
 
 #include "aw_hdmi_snd.h"
 #include "sun8i_hdmi_snd.h"
+
+/* Linux has no name for it: the I2S clock was seen running. */
+#define	HDMI_MC_LOCKONCLOCK_I2SCLK	0x08
 
 SYSCTL_DECL(_hw_sun4i_kms);
 
@@ -53,6 +58,51 @@ struct sun8i_hdmi_snd {
 	struct sysctl_ctx_list		sysctl_ctx;
 	int				force_audio;
 };
+
+/*
+ * Starting is not enough: in some boots of a Pine A64+ the audio input
+ * stayed deaf to the running I2S clock until it was reset once more, and the
+ * monitor got no sound packets. Why is not known, so this asks the
+ * transmitter: it measures CTS from the I2S clock, so that is 0 without one.
+ */
+static bool
+sun8i_hdmi_snd_lock(struct sun8i_hdmi_snd *snd)
+{
+	uint8_t cts, eld[MAX_ELD_BYTES];
+	bool forced;
+	int resets;
+
+	/* Without a monitor there may be no link clock to measure against. */
+	if (!dw_hdmi_get_audio_sink(snd->hdmi, eld, &forced)) {
+		return (false);
+	}
+	for (resets = 0; resets <= 10; resets++) {
+		if (resets > 0) {
+			snd->audio->write(snd->hdmi,
+			    (uint8_t)~HDMI_MC_SWRSTZ_I2SSWRST_REQ,
+			    HDMI_MC_SWRSTZ);
+		}
+		/* The bit tells of the past until it is written. */
+		snd->audio->write(snd->hdmi, HDMI_MC_LOCKONCLOCK_I2SCLK,
+		    HDMI_MC_LOCKONCLOCK);
+		msleep(10);
+		cts = snd->audio->read(snd->hdmi, HDMI_AUD_CTS1) |
+		    snd->audio->read(snd->hdmi, HDMI_AUD_CTS2) |
+		    (snd->audio->read(snd->hdmi, HDMI_AUD_CTS3) &
+		    HDMI_AUD_CTS3_AUDCTS19_16_MASK);
+		if (cts != 0 && (snd->audio->read(snd->hdmi,
+		    HDMI_MC_LOCKONCLOCK) & HDMI_MC_LOCKONCLOCK_I2SCLK) != 0) {
+			if (resets > 0) {
+				dev_info(snd->dev,
+				    "HDMI sound input runs after %d resets\n",
+				    resets);
+			}
+			return (true);
+		}
+	}
+	dev_err(snd->dev, "the HDMI sound input sees no I2S clock\n");
+	return (false);
+}
 
 static int
 sun8i_hdmi_snd_start(void *arg, uint32_t rate)
@@ -84,6 +134,9 @@ sun8i_hdmi_snd_start(void *arg, uint32_t rate)
 		if (error != 0) {
 			dw_hdmi_i2s_ops.audio_shutdown(snd->dev, snd->audio);
 		}
+	}
+	if (error == 0) {
+		(void)sun8i_hdmi_snd_lock(snd);
 	}
 	return (-error);
 }

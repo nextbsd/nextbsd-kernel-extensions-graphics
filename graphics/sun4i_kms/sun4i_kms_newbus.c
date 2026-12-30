@@ -16,10 +16,13 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/kernel.h>
+#include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/sysctl.h>
 
 #include <dev/clk/clk.h>
+#include <dev/ofw/ofw_bus.h>
+#include <dev/ofw/ofw_bus_subr.h>
 
 #include <linux/platform_device.h>
 
@@ -52,7 +55,38 @@ sun4i_newbus_stay(device_t dev __unused)
 	return (EBUSY);
 }
 
-#define	SUN4I_DRIVER(ident, linux_driver, desc, attach)			\
+/*
+ * AwHDMIAudio.kext can own the HDMI node, when it was told to provide sound on
+ * the firmware's picture. The display engine would then wait for its HDMI half
+ * for good and nobody would say why.
+ */
+static bool
+sun4i_hdmi_is_taken(device_t dev)
+{
+	device_t *pcms;
+	int i, n;
+	bool taken;
+
+	if (devclass_get_devices(devclass_find("pcm"), &pcms, &n) != 0) {
+		return (false);
+	}
+	taken = false;
+	for (i = 0; i < n; i++) {
+		if (device_is_attached(pcms[i]) &&
+		    ofw_bus_is_compatible(pcms[i],
+		    "allwinner,sun50i-a64-dw-hdmi")) {
+			device_printf(dev, "%s holds the HDMI transmitter: boot "
+			    "without hw.aw_hdmi_audio.standalone to use the "
+			    "display driver\n", device_get_nameunit(pcms[i]));
+			taken = true;
+		}
+	}
+	free(pcms, M_TEMP);
+	return (taken);
+}
+
+/* What follows the named arguments are further methods, commas included. */
+#define	SUN4I_DRIVER(ident, linux_driver, desc, attach, ...)		\
 static int								\
 ident##_newbus_probe(device_t dev)					\
 {									\
@@ -66,6 +100,7 @@ static device_method_t ident##_newbus_methods[] = {			\
 	/* Asked of all modules before the first one is unloaded. */	\
 	DEVMETHOD(device_quiesce,	sun4i_newbus_stay),		\
 	DEVMETHOD(device_detach,	sun4i_newbus_stay),		\
+	__VA_ARGS__							\
 	DEVMETHOD_END							\
 };									\
 									\
@@ -75,7 +110,7 @@ static driver_t ident##_newbus_driver = {				\
 	sizeof(struct lkpi_newbus_softc),				\
 }
 
-#define	SUN4I_DEVICE(ident, linux_driver, desc)				\
+#define	SUN4I_DEVICE(ident, linux_driver, desc, ...)			\
 static int								\
 ident##_newbus_attach(device_t dev)					\
 {									\
@@ -83,7 +118,8 @@ ident##_newbus_attach(device_t dev)					\
 	return (lkpi_newbus_attach(dev, &linux_driver, #ident));	\
 }									\
 									\
-SUN4I_DRIVER(ident, linux_driver, desc, ident##_newbus_attach)
+SUN4I_DRIVER(ident, linux_driver, desc, ident##_newbus_attach,	\
+    __VA_ARGS__)
 
 /*
  * Every clock of the HDMI pipeline divides the PLL the PHY names. It is set
@@ -96,6 +132,9 @@ sun8i_hdmi_phy_newbus_attach(device_t dev)
 	clk_t pll;
 	int error;
 
+	if (sun4i_hdmi_is_taken(dev)) {
+		return (EBUSY);
+	}
 	error = clk_get_by_ofw_name(dev, 0, "pll-0", &pll);
 	if (error != 0) {
 		device_printf(dev, "cannot get the video PLL: %d\n", error);
@@ -116,10 +155,48 @@ SUN4I_DRIVER(sun8i_hdmi_phy, sun8i_hdmi_phy_driver, "Allwinner HDMI PHY",
     sun8i_hdmi_phy_newbus_attach);
 SUN4I_DEVICE(sun8i_mixer, sun8i_mixer_platform_driver, "Allwinner DE2 mixer");
 SUN4I_DEVICE(sun4i_tcon, sun4i_tcon_platform_driver, "Allwinner TCON");
+
+/*
+ * The sound child (sun8i_hdmi_snd.c) answers for the HDMI node, as this device
+ * has a driver already: the kernel then finds the kext that claims the node
+ * for the child and has it loaded. Only that child: as the parent of a node,
+ * the DDC bus would look for I2C devices in it.
+ */
+static const struct ofw_bus_devinfo *
+sun8i_dw_hdmi_get_devinfo(device_t dev, device_t child)
+{
+
+	if (device_get_name(child) == NULL ||
+	    strcmp(device_get_name(child), "pcm") != 0) {
+		return (NULL);
+	}
+	return (OFW_BUS_GET_DEVINFO(device_get_parent(dev), dev));
+}
+
+#define	SUN8I_DW_HDMI_METHODS						\
+	DEVMETHOD(ofw_bus_get_devinfo,	sun8i_dw_hdmi_get_devinfo),	\
+	DEVMETHOD(ofw_bus_get_compat,	ofw_bus_gen_get_compat),	\
+	DEVMETHOD(ofw_bus_get_model,	ofw_bus_gen_get_model),		\
+	DEVMETHOD(ofw_bus_get_name,	ofw_bus_gen_get_name),		\
+	DEVMETHOD(ofw_bus_get_node,	ofw_bus_gen_get_node),		\
+	DEVMETHOD(ofw_bus_get_type,	ofw_bus_gen_get_type),
+
 SUN4I_DEVICE(sun8i_dw_hdmi, sun8i_dw_hdmi_pltfm_driver,
-    "DesignWare HDMI transmitter");
-SUN4I_DEVICE(sun4i_drm, sun4i_drv_platform_driver,
-    "Allwinner display engine (KMS)");
+    "DesignWare HDMI transmitter", SUN8I_DW_HDMI_METHODS);
+
+static int
+sun4i_drm_newbus_attach(device_t dev)
+{
+
+	if (sun4i_hdmi_is_taken(dev)) {
+		return (EBUSY);
+	}
+	return (lkpi_newbus_attach(dev, &sun4i_drv_platform_driver,
+	    "sun4i_drm"));
+}
+
+SUN4I_DRIVER(sun4i_drm, sun4i_drv_platform_driver,
+    "Allwinner display engine (KMS)", sun4i_drm_newbus_attach);
 
 /*
  * The PHY is not a component: the HDMI driver looks it up when it binds and

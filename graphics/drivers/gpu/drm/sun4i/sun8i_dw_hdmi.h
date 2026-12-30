@@ -187,6 +187,10 @@ struct sun8i_dw_hdmi {
 	struct regulator		*regulator;
 	const struct sun8i_dw_hdmi_quirks *quirks;
 	struct reset_control		*rst_ctrl;
+#ifdef __FreeBSD__
+	/* DEVIATION: sound, see sun4i_kms/sun8i_hdmi_snd.c. */
+	struct sun8i_hdmi_snd		*snd;
+#endif
 };
 
 extern struct platform_driver sun8i_hdmi_phy_driver;

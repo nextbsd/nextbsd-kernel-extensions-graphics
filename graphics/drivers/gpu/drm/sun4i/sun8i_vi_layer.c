@@ -18,6 +18,20 @@
 #include "sun8i_vi_layer.h"
 #include "sun8i_vi_scaler.h"
 
+/*
+ * DE2 sets the opacity of the VI layer in the FCC unit, which only the first
+ * mixer has. On the second mixer of the A64 a read from its address never
+ * completes and freezes the whole system.
+ */
+static bool sun8i_vi_layer_has_alpha(struct sun8i_mixer *mixer)
+{
+	if (mixer->cfg->is_de3)
+		return true;
+
+	return mixer->cfg->vi_num == 1 &&
+	       mixer->cfg->ccsc != CCSC_MIXER1_LAYOUT;
+}
+
 static void sun8i_vi_layer_update_alpha(struct sun8i_mixer *mixer, int channel,
 					int overlay, struct drm_plane *plane)
 {
@@ -39,7 +53,7 @@ static void sun8i_vi_layer_update_alpha(struct sun8i_mixer *mixer, int channel,
 				   SUN8I_MIXER_CHAN_VI_LAYER_ATTR(ch_base,
 								  overlay),
 				   mask, val);
-	} else if (mixer->cfg->vi_num == 1) {
+	} else if (sun8i_vi_layer_has_alpha(mixer)) {
 		regmap_update_bits(mixer->engine.regs,
 				   SUN8I_MIXER_FCC_GLOBAL_ALPHA_REG,
 				   SUN8I_MIXER_FCC_GLOBAL_ALPHA_MASK,
@@ -491,7 +505,8 @@ struct sun8i_layer *sun8i_vi_layer_init_one(struct drm_device *drm,
 		format_count = ARRAY_SIZE(sun8i_vi_layer_formats);
 	}
 
-	if (!mixer->cfg->ui_num && index == 0)
+	/* A single UI layer is the cursor plane, see sun8i_ui_layer_init_one(). */
+	if (mixer->cfg->ui_num <= 1 && index == 0)
 		type = DRM_PLANE_TYPE_PRIMARY;
 
 	/* possible crtcs are set later */
@@ -507,7 +522,7 @@ struct sun8i_layer *sun8i_vi_layer_init_one(struct drm_device *drm,
 
 	plane_cnt = mixer->cfg->ui_num + mixer->cfg->vi_num;
 
-	if (mixer->cfg->vi_num == 1 || mixer->cfg->is_de3) {
+	if (sun8i_vi_layer_has_alpha(mixer)) {
 		ret = drm_plane_create_alpha_property(&layer->plane);
 		if (ret) {
 			dev_err(drm->dev, "Couldn't add alpha property\n");

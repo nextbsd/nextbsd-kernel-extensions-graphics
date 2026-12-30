@@ -233,9 +233,61 @@ static void sun8i_ui_layer_atomic_update(struct drm_plane *plane,
 				     layer->overlay, plane);
 }
 
+static int sun8i_ui_layer_atomic_async_check(struct drm_plane *plane,
+					     struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
+									   plane);
+	struct drm_plane_state *old_state = plane->state;
+
+	/*
+	 * Only a move of the image that is already on screen. Anything else
+	 * changes the routing or replaces a buffer that is still being read,
+	 * and has to wait for the vertical blank.
+	 */
+	if (plane->type != DRM_PLANE_TYPE_CURSOR ||
+	    old_state->crtc != new_state->crtc ||
+	    old_state->fb != new_state->fb ||
+	    old_state->alpha != new_state->alpha ||
+	    old_state->zpos != new_state->zpos ||
+	    !old_state->visible || !new_state->visible)
+		return -EINVAL;
+
+	return 0;
+}
+
+static void sun8i_ui_layer_atomic_async_update(struct drm_plane *plane,
+					       struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
+									   plane);
+	struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
+	struct sun8i_mixer *mixer = layer->mixer;
+
+	plane->state->crtc_x = new_state->crtc_x;
+	plane->state->crtc_y = new_state->crtc_y;
+	plane->state->crtc_w = new_state->crtc_w;
+	plane->state->crtc_h = new_state->crtc_h;
+	plane->state->src_x = new_state->src_x;
+	plane->state->src_y = new_state->src_y;
+	plane->state->src_w = new_state->src_w;
+	plane->state->src_h = new_state->src_h;
+	plane->state->src = new_state->src;
+	plane->state->dst = new_state->dst;
+
+	sun8i_ui_layer_update_coord(mixer, layer->channel, layer->overlay,
+				    plane, plane->state->normalized_zpos);
+	sun8i_ui_layer_update_buffer(mixer, layer->channel, layer->overlay,
+				     plane);
+	regmap_write(mixer->engine.regs, SUN8I_MIXER_GLOBAL_DBUFF,
+		     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
+}
+
 static const struct drm_plane_helper_funcs sun8i_ui_layer_helper_funcs = {
-	.atomic_check	= sun8i_ui_layer_atomic_check,
-	.atomic_update	= sun8i_ui_layer_atomic_update,
+	.atomic_check		= sun8i_ui_layer_atomic_check,
+	.atomic_update		= sun8i_ui_layer_atomic_update,
+	.atomic_async_check	= sun8i_ui_layer_atomic_async_check,
+	.atomic_async_update	= sun8i_ui_layer_atomic_async_update,
 };
 
 static const struct drm_plane_funcs sun8i_ui_layer_funcs = {
@@ -289,7 +341,16 @@ struct sun8i_layer *sun8i_ui_layer_init_one(struct drm_device *drm,
 	if (!layer)
 		return ERR_PTR(-ENOMEM);
 
-	if (index == 0)
+	/*
+	 * Without a cursor plane the display server draws the pointer into the
+	 * picture: it can no longer flip, and every pointer motion costs a pass
+	 * over the screen. The last UI layer is on top of all others. Where it
+	 * is the only one, the picture goes to the VI layer, which ignores
+	 * alpha and so cannot show a pointer.
+	 */
+	if (index == mixer->cfg->ui_num - 1)
+		type = DRM_PLANE_TYPE_CURSOR;
+	else if (index == 0)
 		type = DRM_PLANE_TYPE_PRIMARY;
 
 	/* possible crtcs are set later */

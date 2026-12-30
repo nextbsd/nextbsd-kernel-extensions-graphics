@@ -2,7 +2,7 @@
 #   Safe Boot  the drivers that light up the display and the libraries they load with
 #              (10.9: AppleIntelFramebufferAzul/Capri/SNB, AMD*Controller, AMDFramebuffer, NVDAStartup,
 #              NVDAResman, IOSurface, IOAcceleratorFamily2, AppleGraphicsControl)
-#   (no key)   3D-only accelerators (10.9: AppleIntelHD4000Graphics, AMDRadeonX4000, GeForce): V3D here
+#   (no key)   3D-only accelerators (10.9: AppleIntelHD4000Graphics, AMDRadeonX4000, GeForce): V3D and MaliUtgard here
 # A tagged kext's libraries are tagged too: in Safe Mode only tagged kexts load.
 # A trailing "?" marks a kext only one arch builds. tools/set-osbundlerequired.py applies this table;
 # nothing reads the key yet (it is for a pre-root load path).

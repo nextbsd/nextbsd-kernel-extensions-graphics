@@ -849,6 +849,43 @@ jobs:
           # runs and says WHY rather than the job dying on a bare exit code.
           test -f /tmp/ko-out/v3d.ko
 
+      - name: Build lima.ko (Mali-400/450 GPU)
+        # The render half of the Allwinner A64. Gates like sun4i_kms: nothing
+        # else drives this GPU.
+        if: matrix.target == 'arm64'
+        run: |
+          set +e
+          D=/tmp/drm-kmod
+          S=nbkm-tools/graphics
+          # Self-contained, as for sun4i_kms.
+          mkdir -p $D/drivers/gpu/drm/lima $D/include/uapi/drm $D/include/kunit
+          cp $S/drivers/gpu/drm/lima/* $D/drivers/gpu/drm/lima/
+          cp $S/include/linux/*.h $D/include/linux/
+          cp $S/include/drm/*.h $D/include/drm/
+          cp $S/include/uapi/drm/*.h $D/include/uapi/drm/
+          cp $S/include/kunit/*.h $D/include/kunit/
+          [ -d $D/lkpi ] || cp -R $S/lkpi $D/
+          cp -R $S/lima $D/
+          NPROC=$(nproc)
+          cd /usr/src
+          ./tools/build/make.py \
+            --cross-bindir="${CROSS_BINDIR}" \
+            TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
+            buildenv BUILDENV_SHELL="make -k -C $D/lima -j${NPROC} ${KMOD_CTF_FLAGS} SYSDIR=${KERNEL_SDK}/sys" \
+            > /tmp/lima-build.log 2>&1
+          echo "build exit: $?"
+          grep -E '(error|warning):' /tmp/lima-build.log | sort | uniq -c | head -60
+          cp $D/lima/lima.ko /tmp/ko-out/
+
+      - name: Upload lima build log
+        if: always() && matrix.target == 'arm64'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: lima-build-log
+          path: /tmp/lima-build.log
+          if-no-files-found: ignore
+
       - name: PROBE v3d gap summary (#66)
         # always(): the build step above gates on a missing v3d.ko, and without
         # this the summary + log upload were skipped on exactly the runs that
@@ -1267,7 +1304,7 @@ jobs:
           # does not. A generator reading the driver would confidently emit a
           # personality that never matches the hardware it was generated for.
           # So the strings are checked in, and both spellings are listed.
-          for src in graphics/vc4_kms/VideoCore6KMS graphics/bcm_dvp/BcmDVP graphics/v3d/V3D graphics/bcm2712_pm/BcmPM graphics/sun4i_kms/AllwinnerDisplayKMS; do
+          for src in graphics/vc4_kms/VideoCore6KMS graphics/bcm_dvp/BcmDVP graphics/v3d/V3D graphics/bcm2712_pm/BcmPM graphics/sun4i_kms/AllwinnerDisplayKMS graphics/lima/MaliUtgard; do
             f="nbkm-tools/${src}.iokitpersonalities"
             [ -f "$f" ] && cp "$f" "pers/$(basename "$src").iokitpersonalities"
           done
@@ -1440,6 +1477,17 @@ jobs:
                  -l org.nextbsd.kpi.IOGraphicsExtras \
                  -p pers/AllwinnerDisplayKMS.iokitpersonalities \
                  "$KO/sun4i_kms.ko" AllwinnerDisplayKMS org.nextbsd.driver.AllwinnerDisplayKMS
+          fi
+          # MaliUtgard -- the A64's GPU. It depends on the display kext for the
+          # order only: DRM numbers devices as they attach, and X stops with
+          # "no screens found" when card0 is the one that cannot scan out. V3D
+          # has the same edge below.
+          if [ -f "$KO/lima.ko" ]; then
+            "$K" -o "$O" -l org.nextbsd.kpi.IOGraphics -l org.nextbsd.kpi.DMABuf \
+                 -l org.nextbsd.kpi.IOGraphicsShmem \
+                 -l org.nextbsd.driver.AllwinnerDisplayKMS \
+                 -p pers/MaliUtgard.iokitpersonalities \
+                 "$KO/lima.ko" MaliUtgard org.nextbsd.driver.MaliUtgard
           fi
           # RpiFirmwareClocks -- the provider for /soc/firmware/clocks (#51).
           # Not a graphics driver, but the vc4 display pipeline cannot produce

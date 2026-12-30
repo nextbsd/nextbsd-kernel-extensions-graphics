@@ -168,6 +168,11 @@ struct dw_hdmi {
 	bool edid_is_hdmi;
 	bool edid_has_audio;
 	bool force_audio;
+	/* DEVIATION: see dw_hdmi_read_boot_mode(). */
+	struct drm_display_mode boot_mode;
+	bool boot_mode_offered;		/* boot_mode is one for this display */
+	bool boot_link;			/* the link still runs boot_mode */
+	bool boot_dvi;			/* and with DVI signaling */
 	bool restart_for_audio;		/* see dw_hdmi_restart_for_audio() */
 #endif
 
@@ -1827,6 +1832,13 @@ static void hdmi_config_AVI(struct dw_hdmi *hdmi,
 	else
 		frame.colorspace = HDMI_COLORSPACE_RGB;
 
+#ifdef __FreeBSD__
+	/* DEVIATION: as in dw_hdmi_setup(); a VIC implies limited range. */
+	if (!hdmi->edid_is_hdmi) {
+		frame.video_code = 0;
+	}
+#endif
+
 	/* Set up colorimetry */
 	if (!hdmi_bus_fmt_is_rgb(hdmi->hdmi_data.enc_out_bus_format)) {
 		switch (hdmi->hdmi_data.enc_out_encoding) {
@@ -2276,6 +2288,119 @@ static void hdmi_disable_overflow_interrupts(struct dw_hdmi *hdmi)
 
 #ifdef __FreeBSD__
 /*
+ * DEVIATION: the firmware (U-Boot) already shows the boot splash. Setting the
+ * same mode again turns the PHY off for a quarter of a second, and monitors
+ * take seconds to come back from that. So the mode it left running is read back
+ * here, offered as the preferred one, and when it is the first to be set, the
+ * link is left alone. Interlaced modes are not worth the trouble.
+ */
+static void dw_hdmi_read_boot_mode(struct dw_hdmi *hdmi)
+{
+	const u8 off = HDMI_MC_CLKDIS_PIXELCLK_DISABLE |
+		HDMI_MC_CLKDIS_TMDSCLK_DISABLE;
+	struct drm_display_mode *mode = &hdmi->boot_mode;
+	u8 inv;
+
+	inv = hdmi_readb(hdmi, HDMI_FC_INVIDCONF);
+	if (!hdmi->plat_data->boot_clock ||
+	    (hdmi_readb(hdmi, HDMI_MC_CLKDIS) & off) ||
+	    (inv & HDMI_FC_INVIDCONF_IN_I_P_INTERLACED)) {
+		return;
+	}
+
+	mode->clock = hdmi->plat_data->boot_clock;
+	mode->hdisplay = hdmi_readb(hdmi, HDMI_FC_INHACTV1) << 8 |
+		hdmi_readb(hdmi, HDMI_FC_INHACTV0);
+	mode->hsync_start = mode->hdisplay +
+		(hdmi_readb(hdmi, HDMI_FC_HSYNCINDELAY1) << 8 |
+		 hdmi_readb(hdmi, HDMI_FC_HSYNCINDELAY0));
+	mode->hsync_end = mode->hsync_start +
+		(hdmi_readb(hdmi, HDMI_FC_HSYNCINWIDTH1) << 8 |
+		 hdmi_readb(hdmi, HDMI_FC_HSYNCINWIDTH0));
+	mode->htotal = mode->hdisplay +
+		(hdmi_readb(hdmi, HDMI_FC_INHBLANK1) << 8 |
+		 hdmi_readb(hdmi, HDMI_FC_INHBLANK0));
+	mode->vdisplay = hdmi_readb(hdmi, HDMI_FC_INVACTV1) << 8 |
+		hdmi_readb(hdmi, HDMI_FC_INVACTV0);
+	mode->vsync_start = mode->vdisplay +
+		hdmi_readb(hdmi, HDMI_FC_VSYNCINDELAY);
+	mode->vsync_end = mode->vsync_start +
+		hdmi_readb(hdmi, HDMI_FC_VSYNCINWIDTH);
+	mode->vtotal = mode->vdisplay + hdmi_readb(hdmi, HDMI_FC_INVBLANK);
+	mode->flags = (inv & HDMI_FC_INVIDCONF_HSYNC_IN_POLARITY_MASK ?
+		       DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC) |
+		(inv & HDMI_FC_INVIDCONF_VSYNC_IN_POLARITY_MASK ?
+		 DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC);
+	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+	drm_mode_set_name(mode);
+
+	if (!mode->hdisplay || mode->hsync_end <= mode->hsync_start ||
+	    mode->htotal < mode->hsync_end || !mode->vdisplay ||
+	    mode->vsync_end <= mode->vsync_start ||
+	    mode->vtotal < mode->vsync_end) {
+		dev_warn(hdmi->dev, "no valid mode in the running link: "
+			 DRM_MODE_FMT "\n", DRM_MODE_ARG(mode));
+		return;
+	}
+	dev_info(hdmi->dev, "running link: " DRM_MODE_FMT "\n",
+		 DRM_MODE_ARG(mode));
+	hdmi->boot_mode_offered = true;
+	hdmi->boot_link = true;
+	hdmi->boot_dvi = !(inv & HDMI_FC_INVIDCONF_DVI_MODEZ_HDMI_MODE);
+}
+
+static bool __dw_hdmi_boot_link_matches(struct dw_hdmi *hdmi,
+					const struct drm_display_mode *mode)
+{
+	const u32 polarity = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
+		DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC |
+		DRM_MODE_FLAG_INTERLACE;
+
+	return hdmi->boot_link && hdmi->boot_mode.clock == mode->clock &&
+		drm_mode_match(&hdmi->boot_mode, mode,
+			       DRM_MODE_MATCH_TIMINGS) &&
+		((hdmi->boot_mode.flags ^ mode->flags) & polarity) == 0;
+}
+
+bool dw_hdmi_boot_link_matches(struct dw_hdmi *hdmi,
+			       const struct drm_display_mode *mode)
+{
+	bool matches;
+
+	mutex_lock(&hdmi->mutex);
+	matches = __dw_hdmi_boot_link_matches(hdmi, mode);
+	mutex_unlock(&hdmi->mutex);
+
+	return matches;
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_boot_link_matches);
+
+/*
+ * dw_hdmi_enable_video_path() for a link that runs: the same end state without
+ * stopping the TMDS clock on the way.
+ */
+static void dw_hdmi_keep_video_path(struct dw_hdmi *hdmi)
+{
+	bool csc = is_csc_needed(hdmi);
+
+	hdmi->mc_clkdis |= HDMI_MC_CLKDIS_HDCPCLK_DISABLE |
+			   HDMI_MC_CLKDIS_CSCCLK_DISABLE |
+			   HDMI_MC_CLKDIS_AUDCLK_DISABLE |
+			   HDMI_MC_CLKDIS_PREPCLK_DISABLE;
+	hdmi->mc_clkdis &= ~(HDMI_MC_CLKDIS_PIXELCLK_DISABLE |
+			     HDMI_MC_CLKDIS_TMDSCLK_DISABLE);
+	if (csc) {
+		hdmi->mc_clkdis &= ~HDMI_MC_CLKDIS_CSCCLK_DISABLE;
+	}
+	hdmi_writeb(hdmi, hdmi->mc_clkdis, HDMI_MC_CLKDIS);
+	hdmi_writeb(hdmi, csc ? HDMI_MC_FLOWCTRL_FEED_THROUGH_OFF_CSC_IN_PATH :
+		    HDMI_MC_FLOWCTRL_FEED_THROUGH_OFF_CSC_BYPASS,
+		    HDMI_MC_FLOWCTRL);
+}
+#endif
+
+#ifdef __FreeBSD__
+/*
  * How long the link stays off for the monitor to notice: one that keeps its
  * lock may go on treating the signal as DVI and play nothing.
  */
@@ -2286,11 +2411,24 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 			 const struct drm_connector *connector,
 			 const struct drm_display_mode *mode)
 {
+#ifdef __FreeBSD__
+	bool keep = __dw_hdmi_boot_link_matches(hdmi, mode);
+#endif
 	int ret;
 
 	hdmi_disable_overflow_interrupts(hdmi);
 
 	hdmi->vic = drm_match_cea_mode(mode);
+#ifdef __FreeBSD__
+	/*
+	 * DEVIATION: a monitor that is only said to be HDMI (see
+	 * dw_hdmi_set_force_audio()) knows no TV modes, and so none of the
+	 * limited range that comes with them.
+	 */
+	if (hdmi->sink_is_hdmi && !hdmi->edid_is_hdmi) {
+		hdmi->vic = 0;
+	}
+#endif
 
 	if (!hdmi->vic) {
 		dev_dbg(hdmi->dev, "Non-CEA mode used in HDMI\n");
@@ -2325,6 +2463,11 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 	hdmi->hdmi_data.rgb_limited_range = hdmi->sink_is_hdmi &&
 		drm_default_rgb_quant_range(mode) ==
 		HDMI_QUANTIZATION_RANGE_LIMITED;
+#ifdef __FreeBSD__
+	if (!hdmi->edid_is_hdmi) {
+		hdmi->hdmi_data.rgb_limited_range = false;
+	}
+#endif
 
 	hdmi->hdmi_data.pix_repet_factor = 0;
 	hdmi->hdmi_data.hdcp_enable = 0;
@@ -2334,13 +2477,22 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 	hdmi_av_composer(hdmi, &connector->display_info, mode);
 
 #ifdef __FreeBSD__
+	hdmi->boot_link = false;
 	/*
 	 * A monitor that announces sound is trusted to play it whenever it
 	 * starts. One that does not can go by what it gets when the link comes
-	 * up.
+	 * up, and any monitor can do so for DVI signaling. A link that U-Boot
+	 * started had no sound.
 	 */
 	hdmi->restart_for_audio = hdmi->sink_has_audio &&
-		!hdmi->edid_has_audio && !hdmi->audio_enable;
+		((keep && hdmi->boot_dvi) ||
+		 (!hdmi->edid_has_audio && (keep || !hdmi->audio_enable)));
+	if (keep) {
+		dev_info(hdmi->dev, "kept the running link\n");
+		hdmi->phy.enabled = true;
+		dw_hdmi_keep_video_path(hdmi);
+		goto video_path_done;
+	}
 #endif
 
 	/* HDMI Initializateion Step B.2 */
@@ -2354,6 +2506,9 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 	/* HDMI Initialization Step B.3 */
 	dw_hdmi_enable_video_path(hdmi);
 
+#ifdef __FreeBSD__
+video_path_done:
+#endif
 	if (hdmi->sink_has_audio) {
 		dev_dbg(hdmi->dev, "sink has audio support\n");
 
@@ -2379,6 +2534,12 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 	hdmi_video_sample(hdmi);
 	hdmi_tx_hdcp_config(hdmi);
 
+#ifdef __FreeBSD__
+	/* The reset interrupts the link; no timing changed, so none is due. */
+	if (keep) {
+		return 0;
+	}
+#endif
 	dw_hdmi_clear_overflow(hdmi);
 
 	return 0;
@@ -2554,6 +2715,12 @@ static enum drm_connector_status dw_hdmi_detect(struct dw_hdmi *hdmi)
 
 	result = hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data);
 	hdmi->last_connector_result = result;
+#ifdef __FreeBSD__
+	/* The next display may be another one, with other modes. */
+	if (result == connector_status_disconnected) {
+		hdmi->boot_mode_offered = false;
+	}
+#endif
 
 	return result;
 }
@@ -2634,6 +2801,45 @@ static int dw_hdmi_add_noedid_modes(struct drm_connector *connector)
 }
 #endif
 
+#ifdef __FreeBSD__
+/*
+ * DEVIATION: make the mode U-Boot left running the preferred one, so that the
+ * console and the display server set just that. U-Boot can differ from the EDID
+ * in details such as the sync polarity. Not if the display prefers another size
+ * that can be shown: a sharp picture is worth a black moment.
+ */
+static int dw_hdmi_add_boot_mode(struct dw_hdmi *hdmi,
+				 struct drm_connector *connector)
+{
+	const struct dw_hdmi_plat_data *pdata = hdmi->plat_data;
+	struct drm_display_mode *mode;
+
+	if (!hdmi->boot_mode_offered) {
+		return 0;
+	}
+	list_for_each_entry(mode, &connector->probed_modes, head) {
+		if ((mode->type & DRM_MODE_TYPE_PREFERRED) &&
+		    (mode->hdisplay != hdmi->boot_mode.hdisplay ||
+		     mode->vdisplay != hdmi->boot_mode.vdisplay) &&
+		    pdata->mode_valid(hdmi, pdata->priv_data,
+				      &connector->display_info,
+				      mode) == MODE_OK) {
+			return 0;
+		}
+	}
+	list_for_each_entry(mode, &connector->probed_modes, head) {
+		mode->type &= ~DRM_MODE_TYPE_PREFERRED;
+	}
+	mode = drm_mode_duplicate(connector->dev, &hdmi->boot_mode);
+	if (!mode) {
+		return 0;
+	}
+	drm_mode_probed_add(connector, mode);
+
+	return 1;
+}
+#endif
+
 static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 {
 	struct dw_hdmi *hdmi = container_of(connector, struct dw_hdmi,
@@ -2650,6 +2856,7 @@ static int dw_hdmi_connector_get_modes(struct drm_connector *connector)
 #ifdef __FreeBSD__
 	if (!drm_edid)
 		ret = dw_hdmi_add_noedid_modes(connector);
+	ret += dw_hdmi_add_boot_mode(hdmi, connector);
 #endif
 	drm_edid_free(drm_edid);
 
@@ -3593,6 +3800,9 @@ struct dw_hdmi *dw_hdmi_probe(struct platform_device *pdev,
 		 prod_id1 & HDMI_PRODUCT_ID1_HDCP ? "with" : "without",
 		 hdmi->phy.name);
 
+#ifdef __FreeBSD__
+	dw_hdmi_read_boot_mode(hdmi);
+#endif
 	dw_hdmi_init_hw(hdmi);
 
 	irq = platform_get_irq(pdev, 0);

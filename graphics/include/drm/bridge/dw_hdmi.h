@@ -162,7 +162,20 @@ struct dw_hdmi_plat_data {
 			     unsigned long mpixelclock);
 
 	unsigned int disable_cec : 1;
+#ifdef __FreeBSD__
+	/*
+	 * DEVIATION: pixel clock in kHz of the picture the firmware left
+	 * running through the vendor PHY, 0 for none.
+	 */
+	unsigned int boot_clock;
+#endif
 };
+
+#ifdef __FreeBSD__
+/* Whether the link still sends the firmware's picture, in this very mode. */
+bool dw_hdmi_boot_link_matches(struct dw_hdmi *hdmi,
+			       const struct drm_display_mode *mode);
+#endif
 
 struct dw_hdmi *dw_hdmi_probe(struct platform_device *pdev,
 			      const struct dw_hdmi_plat_data *plat_data);

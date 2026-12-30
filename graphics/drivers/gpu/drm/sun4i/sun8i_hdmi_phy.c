@@ -437,11 +437,54 @@ static void sun8i_hdmi_phy_init_a83t(struct sun8i_hdmi_phy *phy)
 			   SUN8I_HDMI_PHY_DBG_CTRL_ADDR(I2C_ADDR));
 }
 
+#ifdef __FreeBSD__
+/*
+ * DEVIATION: the sequence in sun8i_hdmi_phy_init_h3() starts by switching the
+ * transmitter off. When U-Boot has the PHY sending, all that is left to do is
+ * what U-Boot does not: the DDC and CEC pins.
+ */
+static bool sun8i_hdmi_phy_keep_h3(struct sun8i_hdmi_phy *phy)
+{
+	const u32 pll_on = SUN8I_HDMI_PHY_PLL_CFG1_PLLEN |
+		SUN8I_HDMI_PHY_PLL_CFG1_REG_OD |
+		SUN8I_HDMI_PHY_PLL_CFG1_REG_OD1;
+	const u32 tx_on = SUN8I_HDMI_PHY_ANA_CFG1_TXEN_MASK |
+		SUN8I_HDMI_PHY_ANA_CFG1_TMDSCLK_EN;
+	u32 ana, pll, sts;
+
+	regmap_read(phy->regs, SUN8I_HDMI_PHY_ANA_CFG1_REG, &ana);
+	regmap_read(phy->regs, SUN8I_HDMI_PHY_PLL_CFG1_REG, &pll);
+	regmap_read(phy->regs, SUN8I_HDMI_PHY_ANA_STS_REG, &sts);
+	if ((ana & tx_on) != tx_on || (pll & pll_on) != pll_on ||
+	    (pll & SUN8I_HDMI_PHY_PLL_CFG1_CKIN_SEL_MSK) ||
+	    !(sts & SUN8I_HDMI_PHY_ANA_STS_RCALEND2D)) {
+		return false;
+	}
+
+	regmap_update_bits(phy->regs, SUN8I_HDMI_PHY_ANA_CFG3_REG,
+			   SUN8I_HDMI_PHY_ANA_CFG3_SCLEN |
+			   SUN8I_HDMI_PHY_ANA_CFG3_SDAEN,
+			   SUN8I_HDMI_PHY_ANA_CFG3_SCLEN |
+			   SUN8I_HDMI_PHY_ANA_CFG3_SDAEN);
+	regmap_write(phy->regs, SUN8I_HDMI_PHY_CEC_REG, 0);
+	phy->rcal = (sts & SUN8I_HDMI_PHY_ANA_STS_RCAL_MASK) >> 2;
+	phy->boot_clock = clk_get_rate(phy->clk_phy) / 1000;
+
+	return true;
+}
+#endif
+
 static void sun8i_hdmi_phy_init_h3(struct sun8i_hdmi_phy *phy)
 {
 	unsigned int val;
 
 	sun8i_hdmi_phy_unlock(phy);
+
+#ifdef __FreeBSD__
+	if (sun8i_hdmi_phy_keep_h3(phy)) {
+		return;
+	}
+#endif
 
 	regmap_write(phy->regs, SUN8I_HDMI_PHY_ANA_CFG1_REG, 0);
 	regmap_update_bits(phy->regs, SUN8I_HDMI_PHY_ANA_CFG1_REG,
@@ -580,6 +623,9 @@ void sun8i_hdmi_phy_set_ops(struct sun8i_hdmi_phy *phy,
 		plat_data->phy_ops = variant->phy_ops;
 		plat_data->phy_name = "sun8i_dw_hdmi_phy";
 		plat_data->phy_data = phy;
+#ifdef __FreeBSD__
+		plat_data->boot_clock = phy->boot_clock;
+#endif
 	} else {
 		plat_data->mpll_cfg = variant->mpll_cfg;
 		plat_data->cur_ctr = variant->cur_ctr;

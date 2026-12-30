@@ -425,6 +425,25 @@ static int sun8i_mixer_of_get_id(struct device_node *node)
 	return of_ep.id;
 }
 
+#ifdef __FreeBSD__
+/* DEVIATION: whether U-Boot's picture is on screen through this mixer. */
+static bool sun8i_mixer_is_running(struct sun8i_mixer *mixer)
+{
+	u32 ctl, pipe;
+
+	if (mixer->cfg->is_de3) {
+		return false;
+	}
+	regmap_read(mixer->engine.regs, SUN8I_MIXER_GLOBAL_CTL, &ctl);
+	regmap_read(mixer->engine.regs,
+		    SUN8I_MIXER_BLEND_PIPE_CTL(sun8i_blender_base(mixer)),
+		    &pipe);
+
+	return (ctl & SUN8I_MIXER_GLOBAL_CTL_RT_EN) &&
+		(pipe & SUN8I_MIXER_BLEND_PIPE_CTL_EN_MSK);
+}
+#endif
+
 static int sun8i_mixer_bind(struct device *dev, struct device *master,
 			      void *data)
 {
@@ -545,6 +564,26 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
 	list_add_tail(&mixer->engine.list, &drv->engine_list);
 
 	base = sun8i_blender_base(mixer);
+	plane_cnt = mixer->cfg->vi_num + mixer->cfg->ui_num;
+
+#ifdef __FreeBSD__
+	/*
+	 * DEVIATION: clearing the registers blackens the screen until the
+	 * first commit. U-Boot cleared them itself before it set up the one
+	 * layer it uses. Our first commit switches it to the layer of our
+	 * primary plane within one vertical blank. Only the blend modes of the
+	 * other pipes are missing.
+	 */
+	if (sun8i_mixer_is_running(mixer)) {
+		dev_info(dev, "keeping U-Boot's picture\n");
+		for (i = 0; i < plane_cnt; i++) {
+			regmap_write(mixer->engine.regs,
+				     SUN8I_MIXER_BLEND_MODE(base, i),
+				     SUN8I_MIXER_BLEND_MODE_DEF);
+		}
+		return 0;
+	}
+#endif
 
 	/* Reset registers and disable unused sub-engines */
 	if (mixer->cfg->is_de3) {
@@ -591,7 +630,6 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
 	regmap_write(mixer->engine.regs, SUN8I_MIXER_BLEND_ATTR_FCOLOR(base, 0),
 		     SUN8I_MIXER_BLEND_COLOR_BLACK);
 
-	plane_cnt = mixer->cfg->vi_num + mixer->cfg->ui_num;
 	for (i = 0; i < plane_cnt; i++)
 		regmap_write(mixer->engine.regs,
 			     SUN8I_MIXER_BLEND_MODE(base, i),

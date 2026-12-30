@@ -24,6 +24,12 @@ static void sun8i_dw_hdmi_encoder_mode_set(struct drm_encoder *encoder,
 {
 	struct sun8i_dw_hdmi *hdmi = encoder_to_sun8i_dw_hdmi(encoder);
 
+#ifdef __FreeBSD__
+	/* DEVIATION: U-Boot runs this clock at another rate; that works too. */
+	if (dw_hdmi_boot_link_matches(hdmi->hdmi, adj_mode)) {
+		return;
+	}
+#endif
 	clk_set_rate(hdmi->clk_tmds, mode->crtc_clock * 1000);
 }
 

@@ -601,6 +601,49 @@ static void sun4i_tcon0_mode_set_rgb(struct sun4i_tcon *tcon,
 	regmap_write(tcon->regs, SUN4I_TCON0_IO_TRI_REG, 0);
 }
 
+#ifdef __FreeBSD__
+/*
+ * DEVIATION: whether channel 1 already sends this mode. The sync polarity is
+ * not compared: U-Boot leaves it to the HDMI transmitter, which checks it.
+ */
+static bool sun4i_tcon1_sends_mode(struct sun4i_tcon *tcon,
+				   const struct drm_display_mode *mode)
+{
+	const u32 size = SUN4I_TCON1_BASIC0_X(mode->crtc_hdisplay) |
+		SUN4I_TCON1_BASIC0_Y(mode->crtc_vdisplay);
+	const u32 want[] = {
+		size, size, size,
+		SUN4I_TCON1_BASIC3_H_TOTAL(mode->crtc_htotal) |
+		SUN4I_TCON1_BASIC3_H_BACKPORCH(mode->crtc_htotal -
+					       mode->crtc_hsync_start),
+		SUN4I_TCON1_BASIC4_V_TOTAL(mode->vtotal * 2) |
+		SUN4I_TCON1_BASIC4_V_BACKPORCH(mode->crtc_vtotal -
+					       mode->crtc_vsync_start),
+		SUN4I_TCON1_BASIC5_V_SYNC(mode->crtc_vsync_end -
+					  mode->crtc_vsync_start) |
+		SUN4I_TCON1_BASIC5_H_SYNC(mode->crtc_hsync_end -
+					  mode->crtc_hsync_start),
+	};
+	u32 val;
+	int i;
+
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE) {
+		return false;
+	}
+	if (clk_get_rate(tcon->sclk1) != mode->crtc_clock * 1000UL) {
+		return false;
+	}
+	for (i = 0; i < ARRAY_SIZE(want); i++) {
+		regmap_read(tcon->regs, SUN4I_TCON1_BASIC0_REG + 4 * i, &val);
+		if (val != want[i]) {
+			return false;
+		}
+	}
+
+	return true;
+}
+#endif
+
 static void sun4i_tcon1_mode_set(struct sun4i_tcon *tcon,
 				 const struct drm_display_mode *mode)
 {
@@ -609,6 +652,20 @@ static void sun4i_tcon1_mode_set(struct sun4i_tcon *tcon,
 	u32 val;
 
 	WARN_ON(!tcon->quirks->has_channel_1);
+
+#ifdef __FreeBSD__
+	if (tcon->boot_running) {
+		tcon->boot_running = false;
+		if (sun4i_tcon1_sends_mode(tcon, mode)) {
+			return;
+		}
+		/* What binding does when there is no picture to keep. */
+		dev_info(tcon->dev, "U-Boot's mode is not the one wanted\n");
+		regmap_write(tcon->regs, SUN4I_TCON_GCTL_REG, 0);
+		regmap_update_bits(tcon->regs, SUN4I_TCON1_CTL_REG,
+				   SUN4I_TCON1_CTL_TCON_ENABLE, 0);
+	}
+#endif
 
 	/* Configure the dot clock */
 	clk_set_rate(tcon->sclk1, mode->crtc_clock * 1000);
@@ -849,6 +906,10 @@ static int sun4i_tcon_init_regmap(struct device *dev,
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	void __iomem *regs;
+#ifdef __FreeBSD__
+	u32 ctl, gctl;
+	int ret;
+#endif
 
 	regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(regs))
@@ -861,8 +922,29 @@ static int sun4i_tcon_init_regmap(struct device *dev,
 		return PTR_ERR(tcon->regs);
 	}
 
+#ifdef __FreeBSD__
+	/*
+	 * DEVIATION: the reset that sun4i_tcon_bind() left out, unless U-Boot's
+	 * picture is on screen. The first mode set decides whether it can stay.
+	 */
+	regmap_read(tcon->regs, SUN4I_TCON_GCTL_REG, &gctl);
+	regmap_read(tcon->regs, SUN4I_TCON1_CTL_REG, &ctl);
+	tcon->boot_running = tcon->quirks->has_channel_1 &&
+		(gctl & SUN4I_TCON_GCTL_TCON_ENABLE) &&
+		(ctl & SUN4I_TCON1_CTL_TCON_ENABLE);
+	if (!tcon->boot_running) {
+		ret = reset_control_reset(tcon->lcd_rst);
+		if (ret) {
+			dev_err(dev, "Couldn't reset the TCON\n");
+			return ret;
+		}
+		regmap_write(tcon->regs, SUN4I_TCON_GCTL_REG, 0);
+	}
+	/* Make sure all IRQs are off */
+#else
 	/* Make sure the TCON is disabled and all IRQs are off */
 	regmap_write(tcon->regs, SUN4I_TCON_GCTL_REG, 0);
+#endif
 	regmap_write(tcon->regs, SUN4I_TCON_GINT0_REG, 0);
 	regmap_write(tcon->regs, SUN4I_TCON_GINT1_REG, 0);
 
@@ -1161,8 +1243,13 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
 		}
 	}
 
+#ifdef __FreeBSD__
+	/* DEVIATION: sun4i_tcon_init_regmap() resets it if it is idle. */
+	ret = reset_control_deassert(tcon->lcd_rst);
+#else
 	/* Make sure our TCON is reset */
 	ret = reset_control_reset(tcon->lcd_rst);
+#endif
 	if (ret) {
 		dev_err(dev, "Couldn't deassert our reset line\n");
 		return ret;

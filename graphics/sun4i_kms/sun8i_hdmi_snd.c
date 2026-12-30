@@ -135,7 +135,9 @@ sun8i_hdmi_snd_start(void *arg, uint32_t rate)
 			dw_hdmi_i2s_ops.audio_shutdown(snd->dev, snd->audio);
 		}
 	}
-	if (error == 0) {
+	if (error == 0 && sun8i_hdmi_snd_lock(snd)) {
+		dw_hdmi_restart_for_audio(snd->hdmi);
+		/* Its reset of the link clock can cost the input its lock. */
 		(void)sun8i_hdmi_snd_lock(snd);
 	}
 	return (-error);

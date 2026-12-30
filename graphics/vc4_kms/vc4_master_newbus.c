@@ -61,7 +61,7 @@
 #include <linux/of.h>
 #include <linux/component.h>
 
-#include "vc4_newbus.h"
+#include "lkpi_newbus.h"
 
 /*
  * linuxkpi's moduleparam.h expands a driver's tunables under a sysctl node it
@@ -80,7 +80,7 @@ static int
 vc4_master_newbus_probe(device_t dev)
 {
 
-	return (vc4_newbus_probe(dev, &vc4_platform_driver,
+	return (lkpi_newbus_probe(dev, &vc4_platform_driver,
 	    "Broadcom VideoCore VI (KMS)"));
 }
 
@@ -99,7 +99,7 @@ vc4_master_newbus_attach(device_t dev)
 	 * happens later, when the last component calls component_add(). That
 	 * is why attach succeeding here does not mean the display is up.
 	 */
-	error = vc4_newbus_attach(dev, &vc4_platform_driver, "vc4");
+	error = lkpi_newbus_attach(dev, &vc4_platform_driver, "vc4");
 	if (error != 0)
 		return (error);
 
@@ -113,7 +113,7 @@ static int
 vc4_master_newbus_detach(device_t dev)
 {
 
-	return (vc4_newbus_detach(dev, &vc4_platform_driver));
+	return (lkpi_newbus_detach(dev, &vc4_platform_driver));
 }
 
 static device_method_t vc4_master_newbus_methods[] = {
@@ -126,7 +126,7 @@ static device_method_t vc4_master_newbus_methods[] = {
 static driver_t vc4_master_newbus_driver = {
 	"vc4",
 	vc4_master_newbus_methods,
-	sizeof(struct vc4_newbus_softc),
+	sizeof(struct lkpi_newbus_softc),
 };
 
 /*

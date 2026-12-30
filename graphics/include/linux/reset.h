@@ -85,6 +85,17 @@ devm_reset_control_get_exclusive(struct device *dev, const char *id)
 	return (lkpi_reset_control_get(dev, id, false));
 }
 
+/*
+ * A reset line several devices hold. hwreset has no count of them: whoever
+ * asserts it last wins. Right for a line only one attached driver uses.
+ */
+static inline struct reset_control *
+devm_reset_control_get_shared(struct device *dev, const char *id)
+{
+
+	return (lkpi_reset_control_get(dev, id, false));
+}
+
 static inline struct reset_control *
 devm_reset_control_get_optional(struct device *dev, const char *id)
 {

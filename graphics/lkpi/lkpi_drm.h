@@ -187,6 +187,7 @@ struct cec_msg {
  */
 #include <sys/sysctl.h>
 SYSCTL_DECL(_hw_vc4_kms);
+SYSCTL_DECL(_hw_sun4i_kms);	/* sun4i_kms_newbus.c */
 
 /*
  * <linux/ioport.h> for LinuxKPI's struct resource and resource_size(), which
@@ -261,6 +262,21 @@ void	*lkpi_devm_ioremap(struct device *dev, resource_size_t offset,
 	    resource_size_t size);
 #undef devm_ioremap
 #define	devm_ioremap(dev, off, sz)	lkpi_devm_ioremap((dev), (off), (sz))
+
+/* LinuxKPI has no devm_ioremap_resource(). */
+#ifndef LKPI_NO_IOPORT
+static inline void *
+devm_ioremap_resource(struct device *dev, const struct resource *res)
+{
+	void *regs;
+
+	if (res == NULL) {
+		return (ERR_PTR(-EINVAL));
+	}
+	regs = devm_ioremap(dev, res->start, resource_size(res));
+	return (regs != NULL ? regs : ERR_PTR(-ENOMEM));
+}
+#endif
 
 struct mutex;
 struct drm_device;

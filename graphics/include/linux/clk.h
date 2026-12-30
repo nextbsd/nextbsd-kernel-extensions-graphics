@@ -42,6 +42,51 @@
  */
 struct clk;
 
+#ifdef LKPI_CLK_PROVIDER
+/*
+ * A module that also handles clocks its driver implements itself
+ * (<linux/clk-provider.h>) has two kinds of struct clk. Theirs carry a mark in
+ * bit 0, which is clear in every pointer the framework hands out.
+ */
+#include <linux/of.h>	/* LKPI_SYM */
+
+#define	lkpi_clk_enable	LKPI_SYM(lkpi_clk_enable)
+#define	lkpi_clk_disable	LKPI_SYM(lkpi_clk_disable)
+#define	lkpi_clk_get_rate	LKPI_SYM(lkpi_clk_get_rate)
+#define	lkpi_clk_set_rate	LKPI_SYM(lkpi_clk_set_rate)
+#define	clk_round_rate	LKPI_SYM(clk_round_rate)
+
+struct lkpi_clk;
+
+int	lkpi_clk_enable(struct lkpi_clk *c);
+void	lkpi_clk_disable(struct lkpi_clk *c);
+unsigned long lkpi_clk_get_rate(struct lkpi_clk *c);
+int	lkpi_clk_set_rate(struct lkpi_clk *c, unsigned long rate);
+/* Of the driver's own clocks only: the framework cannot answer this. */
+long	clk_round_rate(struct clk *clk, unsigned long rate);
+
+static inline bool
+lkpi_clk_is_ours(const struct clk *clk)
+{
+
+	return (((uintptr_t)clk & 1) != 0);
+}
+
+static inline struct clk *
+lkpi_clk_tag(struct lkpi_clk *c)
+{
+
+	return ((struct clk *)((uintptr_t)c | 1));
+}
+
+static inline struct lkpi_clk *
+lkpi_clk_untag(struct clk *clk)
+{
+
+	return ((struct lkpi_clk *)((uintptr_t)clk & ~(uintptr_t)1));
+}
+#endif /* LKPI_CLK_PROVIDER */
+
 /*
  * devm_clk_get() -- look up a clock by device-tree name.
  *
@@ -103,6 +148,11 @@ clk_prepare_enable(struct clk *clk)
 
 	if (clk == NULL)
 		return (0);
+#ifdef LKPI_CLK_PROVIDER
+	if (lkpi_clk_is_ours(clk)) {
+		return (lkpi_clk_enable(lkpi_clk_untag(clk)));
+	}
+#endif
 	return (-clk_enable((clk_t)clk));
 }
 
@@ -112,6 +162,12 @@ clk_disable_unprepare(struct clk *clk)
 
 	if (clk == NULL)
 		return;
+#ifdef LKPI_CLK_PROVIDER
+	if (lkpi_clk_is_ours(clk)) {
+		lkpi_clk_disable(lkpi_clk_untag(clk));
+		return;
+	}
+#endif
 	(void)clk_disable((clk_t)clk);
 }
 
@@ -122,6 +178,11 @@ clk_get_rate(struct clk *clk)
 
 	if (clk == NULL)
 		return (0);
+#ifdef LKPI_CLK_PROVIDER
+	if (lkpi_clk_is_ours(clk)) {
+		return (lkpi_clk_get_rate(lkpi_clk_untag(clk)));
+	}
+#endif
 	if (clk_get_freq((clk_t)clk, &freq) != 0)
 		return (0);
 	return ((unsigned long)freq);
@@ -262,6 +323,11 @@ static inline int
 clk_set_rate(struct clk *clk, unsigned long rate)
 {
 
+#ifdef LKPI_CLK_PROVIDER
+	if (lkpi_clk_is_ours(clk)) {
+		return (lkpi_clk_set_rate(lkpi_clk_untag(clk), rate));
+	}
+#endif
 	return (lkpi_clk_set_freq(clk, rate, CLK_SET_ROUND_ANY));
 }
 
@@ -272,6 +338,62 @@ clk_put(struct clk *clk)
 	if (clk == NULL)
 		return;
 	(void)clk_release((clk_t)clk);
+}
+
+/* A clock that runs from here on. As above, nothing releases it by itself. */
+static inline struct clk *
+devm_clk_get_enabled(struct device *dev, const char *id)
+{
+	struct clk *clk;
+	int error;
+
+	clk = devm_clk_get(dev, id);
+	if (IS_ERR(clk)) {
+		return (clk);
+	}
+	error = clk_prepare_enable(clk);
+	if (error != 0) {
+		clk_put(clk);
+		return (ERR_PTR(error));
+	}
+	return (clk);
+}
+
+static inline struct clk *
+devm_clk_get_optional_enabled(struct device *dev, const char *id)
+{
+	struct clk *clk;
+
+	clk = devm_clk_get_enabled(dev, id);
+	/* The device tree names no such clock, or one without a driver. */
+	if (IS_ERR(clk)) {
+		return (NULL);
+	}
+	return (clk);
+}
+
+/*
+ * Forbid other consumers to change the rate. The framework refuses that by
+ * itself while a clock is enabled, see lkpi_clk_set_freq().
+ */
+static inline int
+clk_rate_exclusive_get(struct clk *clk __unused)
+{
+
+	return (0);
+}
+
+static inline void
+clk_rate_exclusive_put(struct clk *clk __unused)
+{
+}
+
+/* Only for a clock from the framework. */
+static inline const char *
+__clk_get_name(struct clk *clk)
+{
+
+	return (clk != NULL ? clk_get_name((clk_t)clk) : NULL);
 }
 
 #endif /* _LINUXKPI_LINUX_CLK_H_ */

@@ -55,6 +55,7 @@ SRCS+=	\
 	lkpi_drm.c \
 	lkpi_platform.c \
 	lkpi_irq.c \
+	lkpi_newbus.c \
 	lkpi_rpi_firmware.c \
 	lkpi_rpi_firmware_mbox.c
 
@@ -66,7 +67,6 @@ SRCS+=	\
 	vc4_gen4_render_stubs.c
 
 SRCS+=	\
-	vc4_newbus.c \
 	vc4_hvs_newbus.c \
 	vc4_crtc_newbus.c \
 	vc4_hdmi_newbus.c \
@@ -150,7 +150,7 @@ CFLAGS+= -I${.CURDIR:H}/include
 CFLAGS+= -I${.CURDIR:H}/include/drm
 CFLAGS+= -I${.CURDIR:H}/include/uapi
 CFLAGS+= -I${.CURDIR:H}/drivers/gpu -I${SRCDIR}
-CFLAGS+= -I${.CURDIR}		# vc4_newbus.h, next to the shims
+CFLAGS+= -I${.CURDIR}		# shim headers next to the shims
 
 CFLAGS+= '-DKBUILD_MODNAME="${KMOD}"'
 CFLAGS+= '-DLINUXKPI_PARAM_PREFIX=vc4_kms_' -DDRM_SYSCTL_PARAM_PREFIX=_${KMOD}
@@ -196,7 +196,7 @@ CFLAGS.lkpi_rpi_firmware_mbox.c+=	-DLKPI_NO_VC4_IOREMAP
 CFLAGS.lkpi_of.c+=		-DLKPI_NO_IOPORT
 CFLAGS.lkpi_platform.c+=	-DLKPI_NO_IOPORT
 CFLAGS.lkpi_irq.c+=		-DLKPI_NO_IOPORT
-CFLAGS.vc4_newbus.c+=		-DLKPI_NO_IOPORT
+CFLAGS.lkpi_newbus.c+=		-DLKPI_NO_IOPORT
 CFLAGS.vc4_hvs_newbus.c+=	-DLKPI_NO_IOPORT
 CFLAGS.vc4_crtc_newbus.c+=	-DLKPI_NO_IOPORT
 CFLAGS.vc4_hdmi_newbus.c+=	-DLKPI_NO_IOPORT

@@ -86,19 +86,80 @@ of_match_device(const struct of_device_id *matches, const struct device *dev)
 }
 
 /*
- * Follow a phandle property to the node it names.
- *
- * The returned struct device_node is allocated here and released by
- * of_node_put(), which is the ownership Linux callers already expect -- they
- * put what they parse. FreeBSD's phandle_t is a plain value with no
- * refcounting behind it, so the allocation exists purely to give the caller
- * something with the shape it is written against.
+ * One struct device_node per tree node, see <linux/of.h>. FreeBSD's phandle_t
+ * is a plain value with no reference count behind it, so the entries are kept
+ * until the module goes.
  */
+struct lkpi_of_node {
+	SLIST_ENTRY(lkpi_of_node)	link;
+	struct device_node		dn;
+};
+
+static SLIST_HEAD(, lkpi_of_node) lkpi_of_interned =
+    SLIST_HEAD_INITIALIZER(lkpi_of_interned);
+static struct mtx lkpi_of_intern_mtx;
+MTX_SYSINIT(lkpi_of_intern_mtx, &lkpi_of_intern_mtx, "lkpi-of-intern",
+    MTX_DEF);
+
+static struct lkpi_of_node *
+lkpi_of_node_lookup(intptr_t node)
+{
+	struct lkpi_of_node *n;
+
+	mtx_assert(&lkpi_of_intern_mtx, MA_OWNED);
+	SLIST_FOREACH(n, &lkpi_of_interned, link) {
+		if (n->dn.node == node) {
+			break;
+		}
+	}
+	return (n);
+}
+
+struct device_node *
+lkpi_of_node_intern(intptr_t node)
+{
+	struct lkpi_of_node *n, *new;
+
+	mtx_lock(&lkpi_of_intern_mtx);
+	n = lkpi_of_node_lookup(node);
+	mtx_unlock(&lkpi_of_intern_mtx);
+	if (n != NULL) {
+		return (&n->dn);
+	}
+
+	new = malloc(sizeof(*new), M_DEVBUF, M_WAITOK | M_ZERO);
+	new->dn.node = node;
+	mtx_lock(&lkpi_of_intern_mtx);
+	/* Another thread may have added it while the lock was dropped. */
+	n = lkpi_of_node_lookup(node);
+	if (n == NULL) {
+		SLIST_INSERT_HEAD(&lkpi_of_interned, new, link);
+		n = new;
+		new = NULL;
+	}
+	mtx_unlock(&lkpi_of_intern_mtx);
+	free(new, M_DEVBUF);
+	return (&n->dn);
+}
+
+static void
+lkpi_of_node_free_all(void *arg __unused)
+{
+	struct lkpi_of_node *n;
+
+	while ((n = SLIST_FIRST(&lkpi_of_interned)) != NULL) {
+		SLIST_REMOVE_HEAD(&lkpi_of_interned, link);
+		free(n, M_DEVBUF);
+	}
+}
+SYSUNINIT(lkpi_of_node_free_all, SI_SUB_DRIVERS, SI_ORDER_FIRST,
+    lkpi_of_node_free_all, NULL);
+
+/* Follow a phandle property to the node it names. */
 struct device_node *
 of_parse_phandle(const struct device_node *np, const char *name, int index)
 {
 #ifdef FDT
-	struct device_node *dn;
 	phandle_t *handles;
 	phandle_t target;
 	ssize_t nhandles;
@@ -120,11 +181,7 @@ of_parse_phandle(const struct device_node *np, const char *name, int index)
 	if (target == 0)
 		return (NULL);
 
-	dn = malloc(sizeof(*dn), M_DEVBUF, M_NOWAIT | M_ZERO);
-	if (dn == NULL)
-		return (NULL);
-	dn->node = (intptr_t)target;
-	return (dn);
+	return (lkpi_of_node_intern(target));
 #else
 	return (NULL);
 #endif
@@ -138,10 +195,8 @@ of_node_get(struct device_node *np)
 }
 
 void
-of_node_put(struct device_node *np)
+of_node_put(struct device_node *np __unused)
 {
-
-	free(np, M_DEVBUF);
 }
 
 #ifdef FDT
@@ -186,7 +241,6 @@ of_find_compatible_node(struct device_node *from, const char *type __unused,
     const char *compat)
 {
 #ifdef FDT
-	struct device_node *np;
 	phandle_t node;
 
 	if (compat == NULL)
@@ -198,11 +252,7 @@ of_find_compatible_node(struct device_node *from, const char *type __unused,
 	while ((node = of_next_node(node)) != 0) {
 		if (!ofw_bus_node_is_compatible(node, compat))
 			continue;
-		np = malloc(sizeof(*np), M_DEVBUF, M_NOWAIT | M_ZERO);
-		if (np == NULL)
-			return (NULL);
-		np->node = node;
-		return (np);
+		return (lkpi_of_node_intern(node));
 	}
 	return (NULL);
 #else
@@ -221,7 +271,6 @@ of_find_matching_node_and_match(struct device_node *from,
     const struct of_device_id *matches, const struct of_device_id **match)
 {
 #ifdef FDT
-	struct device_node *np;
 	const struct of_device_id *id;
 	phandle_t node;
 
@@ -237,13 +286,9 @@ of_find_matching_node_and_match(struct device_node *from,
 		for (id = matches; id->compatible[0] != '\0'; id++) {
 			if (!ofw_bus_node_is_compatible(node, id->compatible))
 				continue;
-			np = malloc(sizeof(*np), M_DEVBUF, M_NOWAIT | M_ZERO);
-			if (np == NULL)
-				return (NULL);
-			np->node = node;
 			if (match != NULL)
 				*match = id;
-			return (np);
+			return (lkpi_of_node_intern(node));
 		}
 	}
 	return (NULL);
@@ -528,7 +573,8 @@ lkpi_set_of_node(struct device *dev, struct device_node *node,
 		return;
 	e = malloc(sizeof(*e), M_DEVBUF, M_WAITOK | M_ZERO);
 	e->dev = dev;
-	e->node = node;
+	/* Callers pass the node embedded in their softc. */
+	e->node = (node != NULL) ? lkpi_of_node_intern(node->node) : NULL;
 	e->match = match;
 	mtx_lock(&lkpi_of_mtx);
 	TAILQ_INSERT_TAIL(&lkpi_of_nodes, e, link);
@@ -803,4 +849,161 @@ of_property_read_bool(const struct device_node *np, const char *name)
 {
 
 	return (of_find_property(np, name, NULL) != NULL);
+}
+
+/* The entry of the table that a node, rather than a device, claims. */
+const struct of_device_id *
+of_match_node(const struct of_device_id *matches, const struct device_node *np)
+{
+#ifdef FDT
+	const struct of_device_id *m;
+
+	if (matches == NULL || np == NULL) {
+		return (NULL);
+	}
+	for (m = matches; m->compatible[0] != '\0'; m++) {
+		if (ofw_bus_node_is_compatible((phandle_t)np->node,
+		    m->compatible)) {
+			return (m);
+		}
+	}
+#endif
+	return (NULL);
+}
+
+/* Compares without the unit address, "port@1" is a "port". */
+bool
+of_node_name_eq(const struct device_node *np, const char *name)
+{
+#ifdef FDT
+	char buf[32];
+	size_t len;
+
+	if (np == NULL || name == NULL) {
+		return (false);
+	}
+	if (OF_getprop((phandle_t)np->node, "name", buf, sizeof(buf)) <= 0) {
+		return (false);
+	}
+	buf[sizeof(buf) - 1] = '\0';
+	len = strcspn(buf, "@");
+	return (strlen(name) == len && strncmp(buf, name, len) == 0);
+#else
+	return (false);
+#endif
+}
+
+struct device_node *
+of_get_next_child(const struct device_node *np, struct device_node *prev)
+{
+#ifdef FDT
+	phandle_t child;
+
+	if (np == NULL) {
+		return (NULL);
+	}
+	child = (prev != NULL) ? OF_peer((phandle_t)prev->node) :
+	    OF_child((phandle_t)np->node);
+	return (child != 0 ? lkpi_of_node_intern(child) : NULL);
+#else
+	return (NULL);
+#endif
+}
+
+struct device_node *
+of_get_next_available_child(const struct device_node *np,
+    struct device_node *prev)
+{
+	struct device_node *child;
+
+	child = prev;
+	do {
+		child = of_get_next_child(np, child);
+	} while (child != NULL && !of_device_is_available(child));
+	return (child);
+}
+
+int
+of_get_child_count(const struct device_node *np)
+{
+	struct device_node *child;
+	int n;
+
+	n = 0;
+	for_each_child_of_node(np, child) {
+		n++;
+	}
+	return (n);
+}
+
+int
+of_get_available_child_count(const struct device_node *np)
+{
+	struct device_node *child;
+	int n;
+
+	n = 0;
+	for_each_available_child_of_node(np, child) {
+		n++;
+	}
+	return (n);
+}
+
+int
+of_property_read_u32(const struct device_node *np, const char *name,
+    uint32_t *valp)
+{
+#ifdef FDT
+	pcell_t val;
+	ssize_t len;
+
+	if (np == NULL) {
+		return (-EINVAL);
+	}
+	len = OF_getencprop((phandle_t)np->node, name, &val, sizeof(val));
+	if (len < 0) {
+		return (-EINVAL);
+	}
+	if (len < (ssize_t)sizeof(val)) {
+		return (-EOVERFLOW);
+	}
+	*valp = val;
+	return (0);
+#else
+	return (-EINVAL);
+#endif
+}
+
+/*
+ * Linux returns a pointer into its unflattened tree. OF_getprop() copies, so
+ * the copy is kept for the caller and never freed: a driver reads a name or
+ * two, once.
+ */
+int
+of_property_read_string_index(const struct device_node *np, const char *name,
+    int index, const char **strp)
+{
+#ifdef FDT
+	char *vals;
+	int i, len, off;
+
+	if (np == NULL || index < 0) {
+		return (-EINVAL);
+	}
+	len = OF_getprop_alloc((phandle_t)np->node, name, (void **)&vals);
+	if (len < 0) {
+		return (-EINVAL);
+	}
+	for (i = 0, off = 0; off < len; i++) {
+		if (i == index) {
+			*strp = &vals[off];
+			return (0);
+		}
+		off += strlen(&vals[off]) + 1;
+	}
+	OF_prop_free(vals);
+	return (-ENODATA);
+#else
+	return (-EINVAL);
+#endif
 }

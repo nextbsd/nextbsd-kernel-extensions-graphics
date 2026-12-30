@@ -82,11 +82,9 @@ lkpi_platform_device_unregister(struct platform_device *pdev)
  * begin, then pass the previous result to continue. Returns NULL when the
  * driver has no more devices.
  *
- * Upstream also takes a reference on the returned device and expects the
- * caller to put_device() it. Nothing here is reference counted -- these
- * devices live exactly as long as their newbus attachment, which outlives the
- * master's bind -- so put_device() is the no-op it already was, and this hands
- * the pointer back directly.
+ * As upstream, the returned device carries a reference the caller drops with
+ * put_device(). The count never reaches zero: lkpi_newbus_attach() holds one,
+ * since these devices live exactly as long as their newbus attachment.
  */
 struct device *
 platform_find_device_by_driver(struct device *start,
@@ -108,7 +106,29 @@ platform_find_device_by_driver(struct device *start,
 			continue;
 		}
 		if (e->drv == drv) {
-			found = &e->pdev->dev;
+			found = get_device(&e->pdev->dev);
+			break;
+		}
+	}
+	mtx_unlock(&lkpi_pdev_mtx);
+	return (found);
+}
+
+/* The registered device a tree node belongs to, with a reference as above. */
+struct platform_device *
+of_find_device_by_node(struct device_node *np)
+{
+	struct lkpi_pdev_ent *e;
+	struct platform_device *found = NULL;
+
+	if (np == NULL) {
+		return (NULL);
+	}
+	mtx_lock(&lkpi_pdev_mtx);
+	TAILQ_FOREACH(e, &lkpi_pdevs, link) {
+		if (dev_of_node(&e->pdev->dev) == np) {
+			found = e->pdev;
+			get_device(&found->dev);
 			break;
 		}
 	}

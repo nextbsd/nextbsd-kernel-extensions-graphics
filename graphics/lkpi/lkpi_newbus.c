@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Shared newbus glue for the vc4 component drivers -- see vc4_newbus.h for
+ * Shared newbus glue for vendored Linux platform drivers -- see lkpi_newbus.h for
  * why this exists (nextbsd-kernel-extensions-graphics#51).
  */
 
@@ -21,10 +21,10 @@
 #include <linux/component.h>
 #include <linux/dma-mapping.h>
 
-#include "vc4_newbus.h"
+#include "lkpi_newbus.h"
 
 int
-vc4_newbus_probe(device_t dev, struct platform_driver *drv, const char *desc)
+lkpi_newbus_probe(device_t dev, struct platform_driver *drv, const char *desc)
 {
 	const struct of_device_id *id;
 
@@ -42,10 +42,22 @@ vc4_newbus_probe(device_t dev, struct platform_driver *drv, const char *desc)
 	return (ENXIO);
 }
 
-int
-vc4_newbus_attach(device_t dev, struct platform_driver *drv, const char *name)
+/*
+ * Undo the registrations of an attach that fails: newbus frees the softc then,
+ * and a later lookup would hand out the device inside it.
+ */
+static void
+lkpi_newbus_forget(struct lkpi_newbus_softc *sc)
 {
-	struct vc4_newbus_softc *sc;
+
+	lkpi_platform_device_unregister(&sc->pdev);
+	lkpi_clear_of_node(&sc->pdev.dev);
+}
+
+int
+lkpi_newbus_attach(device_t dev, struct platform_driver *drv, const char *name)
+{
+	struct lkpi_newbus_softc *sc;
 	struct resource *irq_res;
 	int irq_rid, error;
 
@@ -82,6 +94,8 @@ vc4_newbus_attach(device_t dev, struct platform_driver *drv, const char *name)
 	sc->pdev.dev.parent = NULL;
 	INIT_LIST_HEAD(&sc->pdev.dev.devres_head);
 	spin_lock_init(&sc->pdev.dev.devres_lock);
+	/* Held for good: the softc is what frees this device. */
+	kref_init(&sc->pdev.dev.kobj.kref);
 	INIT_LIST_HEAD(&sc->pdev.dev.irqents);
 	/*
 	 * Unique per instance. A 2712 has two pixelvalves and two HDMI
@@ -112,6 +126,7 @@ vc4_newbus_attach(device_t dev, struct platform_driver *drv, const char *name)
 	    DMA_BIT_MASK(32));
 	if (error != 0) {
 		device_printf(dev, "%s: dma_priv init failed: %d\n", name, error);
+		lkpi_newbus_forget(sc);
 		return (error);
 	}
 
@@ -135,8 +150,10 @@ vc4_newbus_attach(device_t dev, struct platform_driver *drv, const char *name)
 		device_printf(dev, "%s: node %#lx irq %u\n", name,
 		    (long)sc->node.node, sc->pdev.dev.irq);
 
-	if (drv->probe == NULL)
+	if (drv->probe == NULL) {
+		lkpi_newbus_forget(sc);
 		return (ENXIO);
+	}
 
 	/*
 	 * The vendored probe calls component_add(). The block does NOT come up
@@ -147,15 +164,16 @@ vc4_newbus_attach(device_t dev, struct platform_driver *drv, const char *name)
 	error = drv->probe(&sc->pdev);
 	if (error != 0) {
 		device_printf(dev, "%s probe failed: %d\n", name, error);
+		lkpi_newbus_forget(sc);
 		return (ENXIO);
 	}
 	return (0);
 }
 
 int
-vc4_newbus_detach(device_t dev, struct platform_driver *drv)
+lkpi_newbus_detach(device_t dev, struct platform_driver *drv)
 {
-	struct vc4_newbus_softc *sc = device_get_softc(dev);
+	struct lkpi_newbus_softc *sc = device_get_softc(dev);
 
 	/*
 	 * 6.12-era drivers use .remove_new; .remove is checked too so this glue
@@ -171,7 +189,6 @@ vc4_newbus_detach(device_t dev, struct platform_driver *drv)
 	 * master unbinding concurrently still finds a live device rather than
 	 * a half-torn-down one.
 	 */
-	lkpi_platform_device_unregister(&sc->pdev);
-	lkpi_clear_of_node(&sc->pdev.dev);
+	lkpi_newbus_forget(sc);
 	return (0);
 }

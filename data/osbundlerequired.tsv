@@ -21,6 +21,7 @@ RadeonGraphics?	Safe Boot
 BochsGraphics?	Safe Boot
 VBoxGraphics?	Safe Boot
 VideoCore6KMS?	Safe Boot
+AllwinnerDisplayKMS?	Safe Boot
 BcmDVP?	Safe Boot
 BcmPM?	Safe Boot
 RpiFirmwareClocks?	Safe Boot

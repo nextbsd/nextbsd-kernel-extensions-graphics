@@ -13,6 +13,7 @@
  *	simplebus0: <hdmi@7ef05700>    irq 37,38,39,40,41
  *	simplebus1: <gpu>              (the vc6 master)
  *	simplebus0: <i2c@7d508200>     irq 28   (ddc0)
+ *	simplebus0: <i2c@7d508280>              (ddc1)
  *	simplebus0: <interrupt-controller@7c502000>  (disp_intr, hvs/vblank)
  *	simplebus0: <interrupt-controller@7d510600>  (aon_intr, hdmi0+hdmi1)
  *
@@ -34,10 +35,10 @@
  * "brcm,bcm2712d0-vc6" first and "brcm,bcm2712-vc6" second, and the vendored
  * vc4_drv.c match table names the latter.
  *
- * ddc0 is enabled because vc4_hdmi reads EDID over it and returns
- * -EPROBE_DEFER without an adapter. NECESSARY BUT NOT SUFFICIENT:
- * "brcm,brcmstb-i2c" has no FreeBSD driver, so HDMI will still defer until one
- * exists or vc4_hdmi is taught to take EDID from the firmware.
+ * ddc0 and ddc1 are the DDC buses of HDMI0 and HDMI1, driven by brcmstb_iic
+ * (nextbsd-kernel patch 0143). vc4_hdmi reads the EDID over them and sets up
+ * scrambling, which every mode above 340 MHz needs (3840x2160@60). Without its
+ * bus a port takes the EDID from the firmware and is limited to 340 MHz.
  *
  * mop/moplet (TXP, the writeback connector) are deliberately left disabled --
  * component_drivers[] in this port carries only hvs, hdmi and crtc.
@@ -123,9 +124,13 @@
 		__overlay__ { status = "okay"; };
 	};
 
-	/* DDC for EDID. See the note above: no driver for it yet. */
+	/* The DDC buses, one per HDMI port. See the note above. */
 	fragment@6 {
 		target = <&ddc0>;
+		__overlay__ { status = "okay"; };
+	};
+	fragment@7 {
+		target = <&ddc1>;
 		__overlay__ { status = "okay"; };
 	};
 };

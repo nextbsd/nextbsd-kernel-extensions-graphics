@@ -168,6 +168,10 @@ struct sun8i_hdmi_phy {
 	struct regmap			*regs;
 	struct reset_control		*rst_phy;
 	const struct sun8i_hdmi_phy_variant *variant;
+#ifdef __FreeBSD__
+	/* DEVIATION: in kHz, 0 unless U-Boot's picture was on at init. */
+	unsigned int			boot_clock;
+#endif
 };
 
 struct sun8i_dw_hdmi_quirks {

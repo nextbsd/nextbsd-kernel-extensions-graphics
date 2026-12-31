@@ -130,6 +130,7 @@ static int
 sun8i_hdmi_phy_newbus_attach(device_t dev)
 {
 	clk_t pll;
+	uint64_t freq;
 	int error;
 
 	if (sun4i_hdmi_is_taken(dev)) {
@@ -140,7 +141,15 @@ sun8i_hdmi_phy_newbus_attach(device_t dev)
 		device_printf(dev, "cannot get the video PLL: %d\n", error);
 		return (ENXIO);
 	}
-	error = clk_set_freq(pll, AW_PLL_VIDEO0_HZ, 0);
+	/*
+	 * U-Boot's picture usually runs from this very rate. The framework
+	 * only knows that once somebody has asked for it; otherwise it writes
+	 * the PLL again, which loses lock and takes the picture with it.
+	 */
+	error = clk_get_freq(pll, &freq);
+	if (error == 0 && freq != AW_PLL_VIDEO0_HZ) {
+		error = clk_set_freq(pll, AW_PLL_VIDEO0_HZ, 0);
+	}
 	clk_release(pll);
 	if (error != 0) {
 		device_printf(dev, "cannot set the video PLL to %d Hz: %d\n",

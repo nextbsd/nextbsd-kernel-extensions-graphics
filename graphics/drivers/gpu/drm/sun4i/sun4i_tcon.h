@@ -284,6 +284,11 @@ struct sun4i_tcon {
 
 	int				id;
 
+#ifdef __FreeBSD__
+	/* DEVIATION: still sends U-Boot's picture, see sun4i_tcon_bind(). */
+	bool				boot_running;
+#endif
+
 	/* TCON list management */
 	struct list_head		list;
 };

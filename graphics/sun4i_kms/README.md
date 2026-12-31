@@ -46,6 +46,8 @@ order does not matter; without `AwHDMIAudio` there is a picture and no sound.
 
 Sound follows the monitor: signaling comes from its EDID, and clock
 regeneration, infoframe and I2S input are set up again with every mode set.
+Each time the driver checks that the transmitter sees the I2S clock and resets
+its input until it does.
 A monitor whose EDID offers no sound gets DVI signaling and none.
 
 Some monitors play sound all the same. `hw.sun4i_kms.force_hdmi_audio=1` is
@@ -53,6 +55,10 @@ the owner's word for that: HDMI signaling and sound whatever the EDID says,
 assuming no more than 16 bit stereo PCM at 48 kHz. `dev.pcm.N.sink` then starts
 with "forced:". A monitor that only understands DVI may show a wrong picture or
 none; setting it back to 0 over the network returns to what the EDID says.
+Such a monitor can stay silent if its link came up before sound ran, as it does
+at boot. So when the sound driver has started and its clock is seen, the link
+goes off for a second and comes back with sound. The log says `restarting the
+link with sound`. Without `AwHDMIAudio` this never happens.
 With HDMI signaling, modes that match a TV timing including the sync polarity are
 sent as limited range RGB and marked so, as HDMI wants it. Others stay full range.
 

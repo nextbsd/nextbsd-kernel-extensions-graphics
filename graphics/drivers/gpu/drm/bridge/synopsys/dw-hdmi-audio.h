@@ -34,6 +34,8 @@ struct dw_hdmi_i2s_audio_data *dw_hdmi_get_i2s_audio(struct dw_hdmi *hdmi);
 bool dw_hdmi_get_audio_sink(struct dw_hdmi *hdmi, u8 *eld, bool *forced);
 /* HDMI signaling with sound whatever the EDID says; acts at once. */
 void dw_hdmi_set_force_audio(struct dw_hdmi *hdmi, bool force);
+/* Once sound runs; does nothing if the link came up with it. */
+void dw_hdmi_restart_for_audio(struct dw_hdmi *hdmi);
 #endif
 
 #endif

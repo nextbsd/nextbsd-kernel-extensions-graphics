@@ -168,6 +168,7 @@ struct dw_hdmi {
 	bool edid_is_hdmi;
 	bool edid_has_audio;
 	bool force_audio;
+	bool restart_for_audio;		/* see dw_hdmi_restart_for_audio() */
 #endif
 
 	struct pinctrl *pinctrl;
@@ -2273,6 +2274,14 @@ static void hdmi_disable_overflow_interrupts(struct dw_hdmi *hdmi)
 		    HDMI_IH_MUTE_FC_STAT2);
 }
 
+#ifdef __FreeBSD__
+/*
+ * How long the link stays off for the monitor to notice: one that keeps its
+ * lock may go on treating the signal as DVI and play nothing.
+ */
+#define DW_HDMI_SIGNALING_OFF_MS	1000
+#endif
+
 static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 			 const struct drm_connector *connector,
 			 const struct drm_display_mode *mode)
@@ -2323,6 +2332,16 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 
 	/* HDMI Initialization Step B.1 */
 	hdmi_av_composer(hdmi, &connector->display_info, mode);
+
+#ifdef __FreeBSD__
+	/*
+	 * A monitor that announces sound is trusted to play it whenever it
+	 * starts. One that does not can go by what it gets when the link comes
+	 * up.
+	 */
+	hdmi->restart_for_audio = hdmi->sink_has_audio &&
+		!hdmi->edid_has_audio && !hdmi->audio_enable;
+#endif
 
 	/* HDMI Initializateion Step B.2 */
 	ret = hdmi->phy.ops->init(hdmi, hdmi->phy.data,
@@ -2470,12 +2489,8 @@ static void dw_hdmi_update_sink(struct dw_hdmi *hdmi)
  * DEVIATION: some monitors play sound although their EDID has no CEA block.
  * What the EDID says is kept, so that turning this off returns to it. The
  * link only learns about its signaling in dw_hdmi_setup(), so a live one goes
- * off and on again, as it does when the cable is replugged. It stays off long
- * enough for the monitor to notice: one that keeps its lock may go on treating
- * the signal as DVI and play nothing.
+ * off and on again, as it does when the cable is replugged.
  */
-#define DW_HDMI_FORCE_AUDIO_OFF_MS	1000
-
 void dw_hdmi_set_force_audio(struct dw_hdmi *hdmi, bool force)
 {
 	bool was_hdmi, had_audio;
@@ -2488,9 +2503,26 @@ void dw_hdmi_set_force_audio(struct dw_hdmi *hdmi, bool force)
 	if (hdmi->bridge_is_on && (hdmi->sink_is_hdmi != was_hdmi ||
 				   hdmi->sink_has_audio != had_audio)) {
 		dw_hdmi_poweroff(hdmi);
-		msleep(DW_HDMI_FORCE_AUDIO_OFF_MS);
+		msleep(DW_HDMI_SIGNALING_OFF_MS);
 		dw_hdmi_poweron(hdmi);
 		handle_plugged_change(hdmi, true);
+	}
+	mutex_unlock(&hdmi->mutex);
+}
+
+/*
+ * DEVIATION: for the sound side to call once sound runs. On a link that came
+ * up without sound some monitors play none until they lose the signal once.
+ * Only the transmitter stops; the picture behind it stays as it is.
+ */
+void dw_hdmi_restart_for_audio(struct dw_hdmi *hdmi)
+{
+	mutex_lock(&hdmi->mutex);
+	if (hdmi->restart_for_audio && hdmi->bridge_is_on) {
+		dev_info(hdmi->dev, "restarting the link with sound\n");
+		dw_hdmi_poweroff(hdmi);
+		msleep(DW_HDMI_SIGNALING_OFF_MS);
+		dw_hdmi_poweron(hdmi);
 	}
 	mutex_unlock(&hdmi->mutex);
 }
